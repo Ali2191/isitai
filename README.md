@@ -44,7 +44,12 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Open http://localhost:3000. Put a free [Hugging Face token](https://huggingface.co/settings/tokens) into `HUGGINGFACE_API_KEY` to use the AI models. `npm run check-models` tells you if it works. Without it, IsItAI checks the file and its pixels. All settings are described in [`.env.example`](isitai/.env.example).
+Open http://localhost:3000. The AI models can run in two places:
+
+- **At Hugging Face:** put a [token](https://huggingface.co/settings/tokens) into `HUGGINGFACE_API_KEY`. Hugging Face asks for a verified card on the account and charges per use beyond a small monthly credit.
+- **On your own machine, free of charge:** start the [worker](isitai/worker/README.md) and set `MODEL_WORKER_URL`.
+
+`npm run check-models` tells you if they answer. Without it, IsItAI checks the file and its pixels. All settings are described in [`.env.example`](isitai/.env.example).
 
 ffmpeg for audio and video comes with `npm install`.
 
