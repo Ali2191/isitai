@@ -1,1 +1,12 @@
-(empty)
+.DS_Store
+node_modules/
+.next/
+.env
+.env.local
+.vercel/
+__pycache__/
+.venv/
+
+# Written while the app runs
+isitai/.data/*.jsonl
+isitai/.data/*.log
