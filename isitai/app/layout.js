@@ -3,7 +3,7 @@ import "./globals.css"
 export const metadata = {
   metadataBase: new URL('https://isitai-gilt.vercel.app'),
   title: 'IsItAI — Free AI Image Detector',
-  description: 'Detect AI-generated images instantly. Free, no account needed. Multi-layer forensic analysis (EXIF · C2PA · SynthID · FFT · ML ensemble) with plain-English verdicts and honest uncertainty bands.',
+  description: 'Detect AI-generated images instantly. Free, no account needed. Multi-layer forensic analysis (EXIF · C2PA · pixels · AI models) with plain-English verdicts and honest uncertainty bands.',
   keywords: 'AI image detector, detect AI generated images, deepfake detector, Midjourney detector, DALL-E detector, C2PA verification, is this image AI',
   alternates: { canonical: '/' },
   openGraph: {

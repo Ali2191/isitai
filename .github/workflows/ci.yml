@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: isitai
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: isitai/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:api
+      - run: npm run test:browser
+      - run: npm audit --audit-level=high
+
+  worker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: isitai/worker
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: isitai/worker/requirements*.txt
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest
+      - name: Ask the real models
+        run: |
+          python main.py &
+          curl --retry 30 --retry-delay 1 --retry-connrefused --silent http://localhost:8000/health
+          python - <<'PY'
+          import io, json, urllib.request
+          from PIL import Image
+          def ask(path, body, kind="application/octet-stream"):
+              request = urllib.request.Request(f"http://localhost:8000{path}", body, {"content-type": kind})
+              answer = json.load(urllib.request.urlopen(request, timeout=600))
+              print(path, answer)
+              assert 0 <= answer["aiScore"] <= 100 and not answer["errors"]
+          file = io.BytesIO()
+          Image.effect_noise((512, 384), 60).convert("RGB").save(file, "JPEG")
+          ask("/classify", file.getvalue())
+          ask("/text-classify", json.dumps({"text": "I missed the bus again, so I walked. " * 12}).encode(), "application/json")
+          ask("/audio-classify", bytes(4 * 16000))
+          PY

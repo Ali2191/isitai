@@ -8,4 +8,5 @@ cp .env.example .env.local
 npm run dev      # http://localhost:3000
 npm run build
 npm run lint
+npm test
 ```

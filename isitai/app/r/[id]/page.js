@@ -57,7 +57,7 @@ export default function ReportPage({ params }) {
               <div style={{ fontSize: 56 }}>{data.verdict?.emoji}</div>
               <h1 style={{ fontSize: 26, margin: '12px 0 4px', color: data.verdict?.color }}>{data.verdict?.line1}</h1>
               <p style={{ color: muted, margin: 0 }}>AI probability: <strong style={{ color: text }}>{data.score}%</strong> · uncertainty band <strong style={{ color: text }}>{data.band?.label}</strong></p>
-              <p style={{ color: muted, fontSize: 13, marginTop: 12 }}>Analyzed {new Date(data.analyzedAt).toLocaleString()} · confidence {data.confidence}{data.degraded ? ' (models partially degraded)' : ''}</p>
+              <p style={{ color: muted, fontSize: 13, marginTop: 12 }}>Analyzed {new Date(data.analyzedAt).toLocaleString()} · confidence {data.confidence}</p>
             </section>
 
             <section style={{ border: `1px solid ${border}`, borderRadius: 16, padding: 24, marginBottom: 16 }}>
@@ -71,27 +71,8 @@ export default function ReportPage({ params }) {
                     </li>
                   ))}
                 </ul>
-              ) : <p style={{ color: muted, fontSize: 14 }}>Models were unavailable at analysis time — heuristics-only verdict.</p>}
+              ) : <p style={{ color: muted, fontSize: 14 }}>No AI model took part. The result rests on the other checks.</p>}
             </section>
-
-            {data.animated && (
-              <section style={{ border: `1px solid ${border}`, borderRadius: 16, padding: 24, marginBottom: 16 }}>
-                <h2 style={{ fontSize: 16, marginTop: 0 }}>Temporal analysis — animated GIF / video keyframes</h2>
-                <p style={{ color: muted, fontSize: 14, margin: '0 0 10px' }}>
-                  {data.perFrame?.length || 0} of {data.temporal ? 'the sampled' : '?'} frames analyzed frame-by-frame. Noise-floor spread {(data.temporal?.noiseSpread ?? 0).toFixed(3)}, texture spread {(data.temporal?.textureSpread ?? 0).toFixed(3)}, luminance drift {(data.temporal?.meanLumDrift ?? 0).toFixed(3)}.
-                </p>
-                <div style={{ display: 'flex', gap: 3, alignItems: 'flex-end', height: 48, marginBottom: 10 }}>
-                  {(data.perFrame || []).map((f, i) => (
-                    <div key={i} title={`Frame ${i + 1}: ${f.score}% AI`} style={{ flex: 1, height: `${Math.max(4, f.score)}%`, background: f.score >= 55 ? '#ef4444' : '#52525b', borderRadius: 2 }} />
-                  ))}
-                </div>
-                <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
-                  {(data.layers?.pixels?.signals || []).slice(0, 10).map((s, i) => (
-                    <li key={i} style={{ padding: '6px 0', fontSize: 14, color: s.suspicious ? '#fda4af' : '#86efac' }}>{s.suspicious ? '⚠︎' : '✓'} {s.label}</li>
-                  ))}
-                </ul>
-              </section>
-            )}
 
             {data.saliency?.cells?.length > 0 && (
               <section style={{ border: `1px solid ${border}`, borderRadius: 16, padding: 24, marginBottom: 16 }}>
@@ -106,12 +87,13 @@ export default function ReportPage({ params }) {
               </section>
             )}
 
-            {[['Metadata & provenance', data.layers?.metadata], ['Dimensions', data.layers?.dimensions], ['File structure', data.layers?.structure], ['Pixel forensics', data.layers?.pixels], ['Sensor noise (PRNU) & compression', data.layers?.noise], ['Anatomy checks', data.layers?.anatomy]].map(([title, layer]) => (
+            {[['Metadata & provenance', data.layers?.metadata], ['Dimensions', data.layers?.dimensions], ['File structure', data.layers?.structure], ['Pixels', data.layers?.pixels], ['Grain', data.layers?.noise], ['Repeating patterns', data.layers?.fingerprints], ['Anatomy checks', data.layers?.anatomy], ['Over time', data.layers?.temporal], ['Frames', data.layers?.frames], ['Writing statistics', data.layers?.statistics], ['Traces of AI', data.layers?.traces], ['Sound', data.layers?.waveform]]
+              .filter(([, layer]) => layer?.signals?.length).map(([title, layer]) => (
               <section key={title} style={{ border: `1px solid ${border}`, borderRadius: 8, padding: 24, marginBottom: 16 }}>
                 <h2 style={{ fontSize: 16, marginTop: 0 }}>{title} <span style={{ color: muted, fontWeight: 400, fontSize: 13 }}>· score {layer?.score ?? '—'}</span></h2>
                 <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
                   {(layer?.signals || []).slice(0, 10).map((s, i) => (
-                    <li key={i} style={{ padding: '6px 0', fontSize: 14, color: s.suspicious ? '#fda4af' : '#86efac' }}>
+                    <li key={i} style={{ padding: '6px 0', fontSize: 14, color: s.suspicious ? '#b91c1c' : '#15803d' }}>
                       {s.suspicious ? '⚠︎' : '✓'} {s.label}
                       {s.why && <div style={{ color: muted, fontSize: 12.5, marginTop: 2 }}>{s.why}</div>}
                     </li>
@@ -120,7 +102,7 @@ export default function ReportPage({ params }) {
               </section>
             ))}
 
-            <p style={{ color: muted, fontSize: 12.5, textAlign: 'center' }}>{data.privacy}</p>
+            <p style={{ color: muted, fontSize: 12.5, textAlign: 'center' }}>The report is part of this link and holds results only, without the file. It stops working on {new Date(data.expiresAt).toLocaleDateString()}. <a href={`/api/report-pdf?id=${resolved}`} style={{ color: text }}>Version for printing</a></p>
             <div style={{ textAlign: 'center', marginTop: 16 }}>
               <Link href="/" style={{ background: '#161616', color: 'white', padding: '10px 20px', borderRadius: 6, textDecoration: 'none', fontWeight: 600 }}>Check an image yourself →</Link>
             </div>

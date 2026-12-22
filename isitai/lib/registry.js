@@ -11,51 +11,49 @@ import { mkdir, readFile, writeFile, appendFile, rename } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join } from 'path'
 import { createHash } from 'crypto'
+import { shared } from './shared.js'
 
-const DATA_DIR = process.env.DATA_DIR || join(process.cwd(), '.data')
+const DATA_DIR = process.env.DATA_DIR || join(/* turbopackIgnore: true */ process.cwd(), '.data')
 const FILE = join(DATA_DIR, 'verdicts.jsonl')
 const MAX_ENTRIES = 10_000
 const TTL_MS = 90 * 86_400_000 // keep public verdict history for 90 days
 
-let index = null // sha256 -> { entries: [summaries], lastResult }
-let loaded = false
-let writeChain = Promise.resolve()
-let persistedCount = 0
+// sha256 -> { count, levels, entries, lastResult }
+const registry = shared('registry', () => ({ index: new Map(), loading: null, writing: Promise.resolve() }))
+const { index } = registry
 
 export function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex')
 }
 
-async function load() {
-  if (loaded) return index
-  loaded = true
-  index = new Map()
-  persistedCount = 0
-  if (!existsSync(FILE)) return index
+function load() { return (registry.loading ||= read()) }
+
+async function read() {
+  if (!existsSync(FILE)) return
   try {
-    const raw = await readFile(FILE, 'utf8')
     const cutoff = Date.now() - TTL_MS
-    for (const line of raw.split('\n')) {
-      if (!line.trim()) continue
+    const kept = (await readFile(FILE, 'utf8')).split('\n').filter(line => {
       try {
-        const e = JSON.parse(line)
-        if (e.at < cutoff) continue
-        addEntry(e.sha, e, false)
-        persistedCount++
-      } catch { /* skip */ }
-    }
-  } catch { /* start fresh */ }
-  return index
+        const entry = JSON.parse(line)
+        if (entry.at < cutoff) return false
+        addEntry(entry.sha, entry)
+        return true
+      } catch { return false }
+    })
+    // Older lines are dropped from the file as well.
+    await writeFile(FILE + '.tmp', kept.map(line => line + '\n').join(''))
+    await rename(FILE + '.tmp', FILE)
+  } catch { /* the disk cannot be read or written: keep results in memory */ }
 }
 
-function addEntry(sha, e, countUp = true) {
+function addEntry(sha, e) {
   let rec = index.get(sha)
-  if (!rec) { rec = { count: 0, levels: {}, lastResult: null, firstAt: e.at, lastAt: e.at }; index.set(sha, rec) }
+  if (!rec) { rec = { count: 0, levels: {}, entries: [], lastResult: null, firstAt: e.at, lastAt: e.at }; index.set(sha, rec) }
   rec.count += 1
   rec.levels[e.level] = (rec.levels[e.level] || 0) + 1
   rec.lastAt = Math.max(rec.lastAt, e.at)
+  rec.entries = [{ at: e.at, score: e.score, verdict: e.level, confidence: e.confidence || e.result?.confidence || '' }, ...rec.entries].slice(0, 20)
   if (e.result) rec.lastResult = e.result
-  void countUp
 }
 
 /** Record one completed analysis. Stores compact summary + full result. */
@@ -66,28 +64,17 @@ export async function recordVerdict(sha, result) {
     at: result.analyzedAt || Date.now(),
     score: result.score,
     level: result.verdict?.level || 'unknown',
+    confidence: result.confidence,
     band: result.band?.label || null,
     result: slim(result),
   }
   addEntry(sha, entry)
   evictIfNeeded()
-  writeChain = writeChain.then(async () => {
+  registry.writing = registry.writing.then(async () => {
     try {
       await mkdir(DATA_DIR, { recursive: true })
-      if (persistedCount === 0 && index.size > 0) {
-        // rewrite whole file on first persist (fresh or after eviction)
-        const lines = [...index.entries()].map(([sha2, r]) =>
-          JSON.stringify({ sha: sha2, at: r.lastAt, score: r.lastResult?.score, level: Object.keys(r.levels).sort((a, b) => r.levels[b] - r.levels[a])[0], result: r.lastResult })
-        ).join('\n') + '\n'
-        const tmp = FILE + '.tmp'
-        await writeFile(tmp, lines)
-        await rename(tmp, FILE)
-        persistedCount = index.size
-      } else {
-        await appendFile(FILE, JSON.stringify(entry) + '\n')
-        persistedCount++
-      }
-    } catch { /* read-only fs → memory only */ }
+      await appendFile(FILE, JSON.stringify(entry) + '\n')
+    } catch { /* read-only disk: keep results in memory */ }
   })
   return entry
 }
@@ -134,6 +121,7 @@ export async function getVerdictHistory(sha) {
     unanimous: levels.length === 1,
     majorityLevel,
     lastResult: rec.lastResult,
+    entries: rec.entries,
   }
 }
 

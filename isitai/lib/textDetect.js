@@ -2,7 +2,7 @@
 // Fast, transparent stylometry features that separate LLM prose from human
 // writing. Not a black-box classifier — every feature is explainable and the
 // score fuses them with an optional RoBERTa-style model via the self-hosted
-// worker (worker/app.py /classify_text) or HF Inference when configured.
+// worker (worker/main.py) or HF Inference when configured.
 //
 // Layer architecture mirrors the image pipeline: each numbered layer owns a
 // family of signals and contributes to the fused 0–100 AI-likelihood score,
@@ -98,12 +98,13 @@ export function analyzeTextFeatures(text) {
 export async function classifyTextWithWorker(text) {
   const base = process.env.MODEL_WORKER_URL
   if (!base) return null
-  const url = base.replace(/\/$/, '') + '/classify_text'
+  const url = base.replace(/\/$/, '') + '/text-classify'
   const controller = new AbortController()
   const t = setTimeout(() => controller.abort(), 12_000)
   try {
     const res = await fetch(url, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(process.env.MODEL_WORKER_TOKEN ? { Authorization: `Bearer ${process.env.MODEL_WORKER_TOKEN}` } : {}) },
       body: JSON.stringify({ text: String(text).slice(0, 4000) }),
       signal: controller.signal,
     })
@@ -111,7 +112,7 @@ export async function classifyTextWithWorker(text) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const j = await res.json()
     if (typeof j.aiScore !== 'number') throw new Error('bad worker response')
-    return { name: 'worker:text-classifier', aiScore: Math.round(j.aiScore), source: 'worker' }
+    return { name: j.model || 'worker', aiScore: Math.round(j.aiScore), source: 'worker' }
   } catch (e) {
     clearTimeout(t)
     throw new Error(String(e?.message || e).slice(0, 120))

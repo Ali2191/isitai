@@ -5,7 +5,6 @@
 import { readdir, readFile, writeFile, mkdir } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join, extname } from 'path'
-import { register } from 'node:module'
 
 // Next-style ESM imports of lib work directly under node ≥18 for plain JS.
 const { analyzeImage } = await import('../lib/analyze.js')
@@ -17,7 +16,7 @@ for (const [label, dir] of [[0, 'real'], [1, 'ai']]) {
   const p = join(root, dir)
   if (!existsSync(p)) { console.warn(`skip missing ${p}`); continue }
   for (const f of await readdir(p)) {
-    if (!/\.(jpe?g|png|webp|gif)$/i.test(extname(f))) continue
+    if (!/^\.(jpe?g|png|webp|gif)$/i.test(extname(f))) continue
     try {
       const buf = await readFile(join(p, f))
       const r = await analyzeImage(buf)

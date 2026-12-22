@@ -10,7 +10,7 @@ export default function GeneratorComparison() {
   return (
     <ContentShell breadcrumb="Generator fingerprint guide">
       <h1 style={{ fontSize: 'clamp(1.8rem,5vw,2.6rem)', fontWeight: 900, letterSpacing: '-0.03em', margin: '0 0 1rem', lineHeight: 1.15 }}>Midjourney vs DALL·E vs Flux vs Stable Diffusion: Forensic Fingerprints</h1>
-      <P>Sometimes the question isn't "real or AI?" but "which AI made this?" Each major generator leaves a distinct forensic trail. Knowing them helps journalists attribute leaks, artists spot style theft, and anyone sanity-check a detection result.</P>
+      <P>Sometimes the question isn&apos;t &quot;real or AI?&quot; but &quot;which AI made this?&quot; Each major generator leaves a distinct forensic trail. Knowing them helps journalists attribute leaks, artists spot style theft, and anyone sanity-check a detection result.</P>
 
       <H2>Canvas sizes</H2>
       <UL items={[
@@ -19,7 +19,7 @@ export default function GeneratorComparison() {
         'Flux: 1008×1776 / 1776×1008 and other 32-multiple aspect presets.',
         'Stable Diffusion 1.x: 512×512 base; SDXL: 1024×1024 and 832×1216-style aspect buckets.',
       ]} />
-      <P>If a "photo" arrives at exactly 1024×1792, it has almost certainly never touched a camera sensor.</P>
+      <P>If a &quot;photo&quot; arrives at exactly 1024×1792, it has almost certainly never touched a camera sensor.</P>
 
       <H2>Metadata signatures</H2>
       <UL items={[

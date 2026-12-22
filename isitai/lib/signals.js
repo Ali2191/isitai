@@ -105,6 +105,16 @@ const PREFIX = [
   [/^Orientation tag/, 'Orientation tag present — written by camera firmware auto-rotate logic.'],
   [/^Color space/, 'Colorspace tag present — typical of camera EXIF writers.'],
   [/^Unique Camera ID/, 'Some phones embed a per-device unique identifier — impossible for generators to forge.'],
+  [/^AI tool:/, 'Generators often write their own name into the file. A photo from a camera has no reason to carry it.'],
+  [/^Labelled as (made by|edited with) AI/, 'OpenAI, Adobe, Google and others write this standard label into pictures that their models make or change.'],
+  [/^Metadata (mentions|names)/, 'The text part of the file mentions a technique that only AI image tools use.'],
+  [/^Frequency decay exponent/, 'In photographs fine detail gets weaker at a steady rate. Very smooth or artificial pictures fall outside that range.'],
+  [/^(Grain|Little grain|Almost no grain|No grain)/, 'Every camera sensor adds fine noise. Strong compression and noise reduction remove it, and so does generation.'],
+  [/^Repeating grid every|^No repeating grid/, 'The layers that enlarge a picture inside a generator can leave a faint, perfectly regular grid.'],
+  [/^Saved by a standard JPEG library/, 'The compression tables are the ones from the JPEG standard. Most apps, websites and AI tools use them, so this says little on its own.'],
+  [/^Its own quantization tables/, 'Camera makers and Photoshop tune their own compression tables. Other software uses the standard ones.'],
+  [/brightness levels are unused/, 'Gaps between the brightness levels appear after strong contrast edits or when a picture has few colours.'],
+  [/^Mostly plain white/, 'The checks for grain and texture need a photo. Drawings and scans give them little to work with.'],
 ]
 
 export function explainSignal(label) {
@@ -120,7 +130,6 @@ export function describeModel(name) {
   const n = (name || '').toLowerCase()
   if (n.includes('umm-maybe')) return 'Community-trained classifier over GAN and early diffusion outputs (ViT backbone).'
   if (n.includes('haywoodsloan')) return 'Fine-tuned detector with the highest sensitivity on modern diffusion generators (SDXL, Midjourney v6+, Flux).'
-  if (n.includes('umitkaya')) return 'Hugging Face “best AI image detector” ensemble checkpoint — broad coverage across many generator families.'
-  if (n.includes('shunk0211')) return 'Multimodal model — reads BOTH the image and any embedded prompt/metadata text.'
+  if (n.includes('ateeqq')) return 'SigLIP classifier trained on AI and human images.'
   return 'Hugging Face vision classifier used as a second opinion.'
 }

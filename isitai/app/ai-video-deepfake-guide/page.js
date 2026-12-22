@@ -30,7 +30,7 @@ export default function DeepfakeGuide() {
       ]} />
 
       <H2>Compression is your enemy (and theirs)</H2>
-      <P>WhatsApp, Zoom recordings, and broadcast re-encodes destroy pixel-level evidence in real footage too — so pixel detectors false-positive less than you'd think, but also catch fewer fakes. The most robust remaining signals after heavy compression are metadata/provenance and audio-visual desync.</P>
+      <P>WhatsApp, Zoom recordings, and broadcast re-encodes destroy pixel-level evidence in real footage too — so pixel detectors false-positive less than you&apos;d think, but also catch fewer fakes. The most robust remaining signals after heavy compression are metadata/provenance and audio-visual desync.</P>
 
       <H2>Provenance: the strongest defense</H2>
       <UL items={[

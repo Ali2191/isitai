@@ -1,27 +1,18 @@
-// ─── Multi-provider model ensemble with per-model circuit breakers ──────────
-// The image classifier used to depend solely on Hugging Face Inference. This
-// module adds Replicate and fal.ai as fallback providers plus a small
-// circuit-breaker so a cold/rate-limited provider stops costing latency:
+// Calls image and text classifiers that run elsewhere: on Hugging Face, Replicate or fal.ai.
+// Every model has a circuit breaker: after 3 failures in a row it is left alone for a minute, so that one
+// model that is down does not slow down every request.
 //
-//   • every (provider, model) pair gets its own breaker: after 3 consecutive
-//     failures it OPENs for 60 s (fail-fast), then half-opens for one probe;
-//   • models are declared with a preferred provider but transparently fall
-//     back to any other configured provider that can serve them;
-//   • scores from all successful calls feed lib/fusion.js which combines them
-//     with a weighted rank-average (robust to one wildly-off model) instead of
-//     a single-vote or plain mean.
-//
-// Env keys:
-//   HUGGINGFACE_API_KEY  → HF Inference router
-//   REPLICATE_API_TOKEN  → replicate.com prediction API
-//   FAL_KEY              → fal.run queue REST API ("keyid:keysecret")
-//   MODEL_TIMEOUT_MS     → per-call timeout (default 12 000 ms)
+//   HUGGINGFACE_API_KEY                    uses the built-in list of models
+//   REPLICATE_API_TOKEN + REPLICATE_MODEL  adds a Replicate model (its version id)
+//   FAL_KEY + FAL_MODEL                    adds a fal.ai model (its endpoint id)
+//   MODEL_TIMEOUT_MS                       limit for each call (default 12 000)
+import { shared } from './shared.js'
 
 const FAIL_THRESHOLD = Number(process.env.BREAKER_FAILS || 3)
 const OPEN_MS = Number(process.env.BREAKER_OPEN_MS || 60_000)
 
 // ── circuit breaker ──────────────────────────────────────────────────────────
-const breakers = new Map() // key -> { fails, openedAt }
+const breakers = shared('breakers', () => new Map()) // key -> { fails, openedAt }
 
 export function breakerState(key) {
   const b = breakers.get(key)
@@ -57,181 +48,100 @@ export function breakerSnapshot() {
 export function activeProviders() {
   const list = []
   if (process.env.HUGGINGFACE_API_KEY) list.push('huggingface')
-  if (process.env.REPLICATE_API_TOKEN) list.push('replicate')
-  if (process.env.FAL_KEY) list.push('fal')
+  if (process.env.REPLICATE_API_TOKEN && process.env.REPLICATE_MODEL) list.push('replicate')
+  if (process.env.FAL_KEY && process.env.FAL_MODEL) list.push('fal')
   return list
 }
 
-function withTimeout(promise, ms, label) {
-  let timer
-  return Promise.race([
-    Promise.resolve(promise).finally(() => clearTimeout(timer)),
-    new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${label} timed out after ${ms}ms`)), ms) }),
-  ])
-}
+const AI_LABEL = /^(ai|ai[-_ ]?(generated|image|made)|artificial|fake|generated|deepfake|synthetic|machine|positive)$/i
+const HUMAN_LABEL = /^(hum|human|real|authentic|natural|photo|not[-_ ]?ai|negative)$/i
 
-// ── Hugging Face Inference router ────────────────────────────────────────────
-async function hfClassify(modelName, buffer, mimeType, timeoutMs) {
-  const key = process.env.HUGGINGFACE_API_KEY
-  const controller = new AbortController()
-  const t = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const res = await fetch(`https://router.huggingface.co/hf-inference/models/${modelName}`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, 'Content-Type': mimeType },
-      body: buffer,
-      signal: controller.signal,
-    })
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '')
-      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 120)}`)
-    }
-    const text = await res.text()
-    let data
-    try { data = JSON.parse(text) } catch { throw new Error(`Non-JSON response: ${text.slice(0, 80)}`) }
-    if (data.error) throw new Error(String(data.error).slice(0, 120))
-    if (!Array.isArray(data)) throw new Error('Unexpected response format')
-    const aiEntry = data.find(d => {
-      const label = (d.label || '').toLowerCase()
-      return label.includes('artificial') || label.includes('fake') || label.includes('ai') ||
-        label === 'ai-generated' || label === 'generated' || label === 'deepfake' || label === 'positive'
-    })
-    if (!aiEntry) throw new Error(`No AI label in: ${data.map(d => d.label).join(', ')}`)
-    return { aiScore: Math.round(aiEntry.score * 100), rawLabels: data.map(d => ({ label: d.label, score: Math.round(d.score * 100) })) }
-  } finally { clearTimeout(t) }
-}
-
-// ── Replicate (image-classifier style deployments) ──────────────────────────
-async function replicateClassify(modelName, buffer, timeoutMs) {
-  const token = process.env.REPLICATE_API_TOKEN
-  const controller = new AbortController()
-  const t = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const b64 = buffer.toString('base64')
-    const mime = 'image/jpeg'
-    const res = await fetch('https://api.replicate.com/v1/predictions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Prefer: 'wait', // synchronous completion when supported
-      },
-      body: JSON.stringify({
-        version: modelName, // pin a public version id or owner/name:version
-        input: { img: `data:${mime};base64,${b64}` },
-      }),
-      signal: controller.signal,
-    })
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '')
-      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 120)}`)
-    }
-    const j = await res.json()
-    if (j.status && j.status !== 'succeeded') throw new Error(`replicate status: ${j.status}`)
-    const out = j.output
-    return normalizeOutput(out)
-  } finally { clearTimeout(t) }
-}
-
-// ── fal.ai (queue REST, subscription-friendly) ──────────────────────────────
-async function falClassify(endpoint, buffer, timeoutMs) {
-  const key = process.env.FAL_KEY // "keyid:keysecret"
-  const controller = new AbortController()
-  const t = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const res = await fetch(`https://queue.fal.run/${endpoint}`, {
-      method: 'POST',
-      headers: { Authorization: `Key ${key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ image_url: `data:image/jpeg;base64,${buffer.toString('base64')}` }),
-      signal: controller.signal,
-    })
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '')
-      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 120)}`)
-    }
-    let j = await res.json()
-    // queue API returns a request id first — poll the status URL if needed
-    if (j.status_url && !j.response) {
-      const base = j.status_url.replace(/^https:\/\/queue\.fal\.run/, '')
-      const statusUrl = base.startsWith('http') ? base : `https://queue.fal.run${base}`
-      const logUrl = statusUrl.replace('/status/', '/status-stream/') + '?logs=0'
-      const deadline = Date.now() + timeoutMs
-      while (Date.now() < deadline) {
-        const sr = await fetch(logUrl, { headers: { Authorization: `Key ${key}` }, signal: controller.signal })
-        if (sr.ok) {
-          const sj = await sr.json().catch(() => null)
-          if (sj && (sj.status === 'COMPLETED' || sj.payload)) { j = sj.payload || sj; break }
-          if (sj && sj.status === 'FAILED') throw new Error('fal request failed')
-        }
-        await new Promise(r => setTimeout(r, 900))
-      }
-    }
-    return normalizeOutput(j.response ?? j.output ?? j)
-  } finally { clearTimeout(t) }
-}
-
-/** Normalize heterogeneous classifier outputs → {aiScore, rawLabels}. */
-function normalizeOutput(out) {
-  if (out == null) throw new Error('empty output')
-  if (typeof out === 'number') return { aiScore: Math.round(out <= 1 ? out * 100 : out), rawLabels: [{ label: 'score', score: Math.round(out) }] }
-  if (typeof out === 'string') {
-    if (/real|human|authentic/i.test(out)) return { aiScore: 5, rawLabels: [{ label: out, score: 95 }] }
-    if (/ai|fake|generated|deepfake/i.test(out)) return { aiScore: 95, rawLabels: [{ label: out, score: 95 }] }
-    const n = Number(out); if (Number.isFinite(n)) return normalizeOutput(n)
-    throw new Error(`unparseable string output: ${out.slice(0, 40)}`)
+/** Turns the answers that classifiers give into a number from 0 (made by a person) to 100 (made by AI). */
+export function readClassifier(output) {
+  let out = output
+  while (Array.isArray(out) && Array.isArray(out[0])) out = out[0]
+  if (Array.isArray(out) && typeof out[0] !== 'object') out = out[0]
+  const percent = value => Math.round(Math.max(0, Math.min(100, value <= 1 ? value * 100 : value)))
+  if (typeof out === 'number') return { aiScore: percent(out), rawLabels: [] }
+  if (typeof out === 'string' && out.trim() !== '') {
+    if (Number.isFinite(Number(out))) return readClassifier(Number(out))
+    if (AI_LABEL.test(out.trim())) return { aiScore: 95, rawLabels: [] }
+    if (HUMAN_LABEL.test(out.trim())) return { aiScore: 5, rawLabels: [] }
   }
   if (Array.isArray(out)) {
-    // replicate often returns [{label,score}] like HF
-    const flat = out[0] && typeof out[0] === 'object' && 'label' in out[0] ? out : null
-    if (flat) {
-      const ai = flat.find(d => /ai|fake|generated|deepfake|artificial/i.test(d.label || ''))
-      if (ai) return { aiScore: Math.round((ai.score <= 1 ? ai.score * 100 : ai.score)), rawLabels: flat.map(d => ({ label: d.label, score: Math.round(d.score <= 1 ? d.score * 100 : d.score) })) }
-      throw new Error('no AI label in array output')
-    }
-    return normalizeOutput(out[0])
+    const rawLabels = out.map(entry => ({ label: String(entry?.label), score: percent(Number(entry?.score) || 0) }))
+    const ai = rawLabels.find(entry => AI_LABEL.test(entry.label))
+    const human = rawLabels.find(entry => HUMAN_LABEL.test(entry.label))
+    if (ai) return { aiScore: ai.score, rawLabels }
+    if (human) return { aiScore: 100 - human.score, rawLabels }
+    throw new Error(`no known label in ${rawLabels.map(entry => entry.label).join(', ').slice(0, 80)}`)
   }
-  if (typeof out === 'object') {
-    for (const k of ['ai_score', 'aiscore', 'probability', 'score', 'label']) {
-      if (out[k] != null) {
-        const v = out[k]
-        if (typeof v === 'number') return { aiScore: Math.round(v <= 1 ? v * 100 : v), rawLabels: [{ label: k, score: Math.round(v <= 1 ? v * 100 : v) }] }
-        if (typeof v === 'string') return normalizeOutput(v)
-      }
+  if (out && typeof out === 'object') {
+    for (const key of ['aiScore', 'ai_score', 'ai_probability', 'probability', 'score']) {
+      if (typeof out[key] === 'number') return { aiScore: percent(out[key]), rawLabels: [] }
     }
-    throw new Error(`unrecognized object output: ${Object.keys(out).slice(0, 6).join(',')}`)
+    for (const key of ['output', 'result', 'results', 'label']) if (out[key] != null) return readClassifier(out[key])
   }
-  throw new Error('unrecognized output shape')
+  throw new Error('the model answered in a form that is not understood')
 }
 
-const PROVIDERS = {
-  huggingface: { call: (m, buf, mime, to) => hfClassify(m.name, buf, mime, to) },
-  replicate: { call: (m, buf, _mime, to) => replicateClassify(m.replicate || m.name, buf, to) },
-  fal: { call: (m, buf, _mime, to) => falClassify(m.fal || m.name, buf, to) },
+async function ask(url, options, timeoutMs) {
+  const res = await fetch(url, { method: 'POST', ...options, signal: AbortSignal.timeout(timeoutMs) })
+  const body = await res.text()
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${body.slice(0, 120)}`)
+  try { return JSON.parse(body) } catch { throw new Error('the answer is not JSON') }
 }
 
-/**
- * Call one logical model through its preferred provider, falling back to any
- * other configured provider that knows it. Each (provider,model) pair has an
- * independent circuit breaker.
- * @returns {Promise<{aiScore:number, rawLabels:Array, provider:string}>}
- */
+const HF = () => process.env.HUGGINGFACE_URL || 'https://router.huggingface.co/hf-inference'
+
+async function hfClassify(model, body, contentType, timeoutMs) {
+  return readClassifier(await ask(`${HF()}/models/${model}`, {
+    headers: { Authorization: `Bearer ${process.env.HUGGINGFACE_API_KEY}`, 'Content-Type': contentType }, body,
+  }, timeoutMs))
+}
+
+const dataUrl = (buffer, mimeType) => `data:${mimeType};base64,${buffer.toString('base64')}`
+
+async function replicateClassify(model, buffer, mimeType, timeoutMs) {
+  const answer = await ask(process.env.REPLICATE_URL || 'https://api.replicate.com/v1/predictions', {
+    headers: { Authorization: `Bearer ${process.env.REPLICATE_API_TOKEN}`, 'Content-Type': 'application/json', Prefer: 'wait' },
+    body: JSON.stringify({ version: model, input: { [process.env.REPLICATE_INPUT || 'image']: dataUrl(buffer, mimeType) } }),
+  }, timeoutMs)
+  if (answer.status !== 'succeeded') throw new Error(`Replicate: ${answer.error || answer.status}`)
+  return readClassifier(answer.output)
+}
+
+async function falClassify(model, buffer, mimeType, timeoutMs) {
+  return readClassifier(await ask(`${process.env.FAL_URL || 'https://fal.run'}/${model}`, {
+    headers: { Authorization: `Key ${process.env.FAL_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ image_url: dataUrl(buffer, mimeType) }),
+  }, timeoutMs))
+}
+
+/** Asks Hugging Face whether a text was written by AI. */
+export async function classifyText(text, timeoutMs = Number(process.env.MODEL_TIMEOUT_MS || 12000)) {
+  const model = process.env.TEXT_MODEL || 'fakespot-ai/roberta-base-ai-text-detection-v1'
+  const key = `text:${model}`
+  if (!breakerAllows(key)) throw new Error('the text model is paused after several failures')
+  try {
+    const { aiScore } = await hfClassify(model, JSON.stringify({ inputs: text, parameters: { truncation: true, top_k: 2 } }), 'application/json', timeoutMs)
+    breakerRecord(key, true)
+    return { name: model, shortName: model.split('/').pop(), aiScore }
+  } catch (error) { breakerRecord(key, false); throw error }
+}
+
+const PROVIDERS = { huggingface: hfClassify, replicate: replicateClassify, fal: falClassify }
+
+/** Asks one model about one image. Returns { aiScore, rawLabels, provider }. */
 export async function callProvider(model, buffer, mimeType = 'image/jpeg', timeoutMs = Number(process.env.MODEL_TIMEOUT_MS || 12000)) {
-  const chain = [model.provider, ...(model.fallbacks || [])].filter(Boolean)
-  const errors = []
-  for (const p of chain) {
-    const impl = PROVIDERS[p]
-    if (!impl) { errors.push(`${p}: unknown provider`); continue }
-    if (!activeProviders().includes(p)) { errors.push(`${p}: not configured`); continue }
-    const key = `${p}:${model.name}`
-    if (!breakerAllows(key)) { errors.push(`${p}: circuit open`); continue }
-    try {
-      const r = await withTimeout(impl.call(model, buffer, mimeType, timeoutMs), timeoutMs + 1500, `${p}/${model.shortName || model.name}`)
-      breakerRecord(key, true)
-      return { ...r, provider: p }
-    } catch (e) {
-      breakerRecord(key, false)
-      errors.push(`${p}: ${String(e?.message || e).slice(0, 110)}`)
-    }
+  const key = `${model.provider}:${model.name}`
+  if (!breakerAllows(key)) throw new Error(`${model.name}: paused after several failures`)
+  try {
+    const answer = await PROVIDERS[model.provider](model.name, buffer, mimeType, timeoutMs)
+    breakerRecord(key, true)
+    return { ...answer, provider: model.provider }
+  } catch (error) {
+    breakerRecord(key, false)
+    throw new Error(`${model.name}: ${String(error?.message || error).slice(0, 140)}`)
   }
-  throw new Error(errors.join(' | ').slice(0, 240))
 }

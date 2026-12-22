@@ -1,26 +1,57 @@
-# IsItAI model worker (self-hosted ensemble)
+# Model worker
 
-Avoids Hugging Face Inference API rate limits. Runs TruFor/AIDE-style CNN
-detectors + openai-detector text model + optional ASVspoof audio model behind
-one small FastAPI app.
+Runs the AI detection models on your own machine instead of Hugging Face. It has models for images, for text, and for audio, which the hosted service does not offer.
 
-## Run locally
-```bash
-cd worker
-python -m venv .venv && .venv/bin/pip install -r requirements.txt
-WORKER_TOKEN=secret123 .venv/bin/python main.py
+## Run it
+
+You need Python 3.10 or newer and about 4 GB of memory.
+
+```sh
+cd isitai/worker
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+WORKER_TOKEN=choose-a-password python main.py
 ```
 
-## Connect the web app
-```
+Then add this to the web app's `.env.local` and restart it:
+
+```sh
 MODEL_WORKER_URL=http://localhost:8000
-MODEL_WORKER_TOKEN=secret123
+MODEL_WORKER_TOKEN=choose-a-password
 ```
 
-## Deploy free tier
-- **Modal**: `modal deploy modal_deploy.py` (see file header).
-- **RunPod**: serverless container with `CMD uvicorn main:app --host 0.0.0.0 --port 8000`,
-  env `WORKER_TOKEN`, min-replicas 0.
+The models are downloaded the first time they are used, about 1.5 GB in all.
 
-Endpoints: `/health`, `/classify` (image bytes → aiScore), `/text-classify`,
-`/audio-classify` (raw f32 PCM). All degrade with 503 rather than guess.
+## Put it on a server
+
+- **Docker:** `docker build -t isitai-worker . && docker run -p 8000:8000 -e WORKER_TOKEN=choose-a-password isitai-worker`
+- **Modal:** follow the four lines at the top of `modal_deploy.py`.
+
+## Settings
+
+| Variable | Default |
+|---|---|
+| `WORKER_TOKEN` | none, everyone can use it |
+| `WORKER_MODELS` | three image models, separated by commas |
+| `WORKER_TEXT_MODEL` | `fakespot-ai/roberta-base-ai-text-detection-v1` |
+| `WORKER_AUDIO_MODEL` | `mo-thecreator/Deepfake-audio-detection` |
+| `WORKER_DEVICE` | `-1` for the processor, `0` for the first graphics card |
+| `HOST`, `PORT` | `127.0.0.1`, `8000` |
+
+Any classifier from Hugging Face works if one of its labels is called something like `ai`, `artificial`, `fake` or `generated`.
+
+## Endpoints
+
+| | Body | Answer |
+|---|---|---|
+| `POST /classify` | an image file | `{"aiScore": 0-100, "model": "...", "perModel": {...}}` |
+| `POST /text-classify` | `{"text": "..."}` | the same |
+| `POST /audio-classify` | 32-bit float samples, mono, 16 kHz | the same |
+| `GET /health` | | the models in use |
+
+## Tests
+
+```sh
+pip install -r requirements-dev.txt
+pytest
+```

@@ -17,6 +17,7 @@ const surface = '#fafafa'      // subtle fills
 function verdictText(result) {
   const s = result.score, v = result.verdict || {}
   switch (v.level) {
+    case 'inconclusive': return { line2: `The checks give ${s}%, with a range of ${result.band?.label}. That is not enough to say either way.`, sub: 'Pictures without metadata, such as screenshots and downloads from social media, often end up here.' }
     case 'definitive-ai': return { line2: `High-confidence evidence across multiple layers puts AI probability at ${s}% (band ${result.band?.label}).`, sub: 'Strong generator fingerprints were found in metadata, pixels and/or model scores.' }
     case 'likely-ai': return { line2: `We estimate a ${s}% chance this image is AI-generated (uncertainty band ${result.band?.label}).`, sub: 'More evidence points toward generation than authentic capture.' }
     case 'uncertain': return { line2: `Signals are mixed — ${s}% lean toward AI, with an uncertainty band of ${result.band?.label}.`, sub: 'This image may be AI-enhanced, heavily edited, re-uploaded, or from an unfamiliar generator.' }
@@ -27,6 +28,7 @@ function verdictText(result) {
 }
 
 const VMARK = {
+  'inconclusive': { mark: '[?]', note: 'Inconclusive' },
   'definitive-ai': { mark: '[!]', note: 'High AI probability' },
   'likely-ai': { mark: '[!]', note: 'Leans AI-generated' },
   'uncertain': { mark: '[?]', note: 'Mixed evidence' },
@@ -82,11 +84,9 @@ export default function Home() {
     const dur = 700
     const step = ts => {
       if (!start) start = ts
-      setDisplayScore(Math.min(100, Math.round((ts - start) / dur * 100)))
+      setDisplayScore(Math.round(result.score * Math.min(1, (ts - start) / dur)))
       if (ts - start < dur) raf = requestAnimationFrame(step)
     }
-    cancelAnimationFrame(raf)
-    setDisplayScore(0)
     raf = requestAnimationFrame(step)
     return () => cancelAnimationFrame(raf)
   }, [result])
@@ -106,13 +106,16 @@ export default function Home() {
 
   useEffect(() => { setHistory(loadHistory()) }, [])
 
+  // The browser extension opens /?url=...&auto=1
+  const [fromLink, setFromLink] = useState(false)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const incoming = params.get('url')
     if (!incoming) return
+    setPage('detect')
     setMode('url')
     setUrlInput(incoming)
-    if (params.get('auto') === '1') window.setTimeout(() => document.querySelector('[data-auto-detect]')?.click(), 0)
+    if (params.get('auto') === '1') setFromLink(true)
   }, [])
 
   const bg = '#ffffff'
@@ -137,7 +140,7 @@ export default function Home() {
   const handleFile = f => {
     if (!f) return
     if (!f.type.startsWith('image/')) { setError('Please select an image file.'); return }
-    if (f.size > 20 * 1024 * 1024) { setError('Image too large (max 20 MB).'); return }
+    if (f.size > 10 * 1024 * 1024) { setError('Image too large (max 10 MB).'); return }
     setError(null); setImageFile(f); setResult(null); setFeedbackSent(null); setShareUrl(null)
     const r = new FileReader()
     r.onload = e => setImagePreview(e.target.result)
@@ -163,6 +166,7 @@ export default function Home() {
     // would throw "Unexpected token '<'" — surface a clear message instead.
     const ct = res.headers.get('content-type') || ''
     if (!ct.includes('application/json')) {
+      if (res.status === 413) throw new Error('This server does not accept a file that large. Try a smaller copy, or paste a link to the image.')
       throw new Error(`Server returned an unexpected response (HTTP ${res.status}). Please try again.`)
     }
     const data = await res.json()
@@ -192,6 +196,13 @@ export default function Home() {
       setIsLoading(false)
     }
   }
+
+  useEffect(() => {
+    if (!fromLink || !urlInput) return
+    setFromLink(false)
+    handleDetect()
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once, when the link has been filled in
+  }, [fromLink])
 
   const addBatchFiles = list => {
     const files = Array.from(list || []).filter(f => f.type.startsWith('image/')).slice(0, 10 - batchFiles.length)
@@ -273,7 +284,8 @@ export default function Home() {
   const layerDefs = result_ ? [
     { icon: 'M', title: 'Metadata & Provenance', layer: result_.layers?.metadata },
     { icon: 'P', title: 'Pixel Forensics', layer: result_.layers?.pixels },
-    { icon: 'N', title: 'Sensor Noise (PRNU) & Compression', layer: result_.layers?.noise },
+    { icon: 'N', title: 'Grain', layer: result_.layers?.noise },
+    { icon: 'R', title: 'Repeating Patterns', layer: result_.layers?.fingerprints },
     { icon: 'A', title: 'Anatomy Checks', layer: result_.layers?.anatomy },
     { icon: 'F', title: 'File Structure', layer: result_.layers?.structure },
     { icon: 'D', title: 'Dimensions', layer: result_.layers?.dimensions },
@@ -293,9 +305,9 @@ export default function Home() {
 
   const howContent = [
     {
-      title: 'Diverse ML model ensemble', icon: '01',
-      body: 'Multiple specialized classifiers analyze pixel-level statistical patterns invisible to the eye. Requests run in parallel with timeouts via Promise.allSettled — if one model is cold or down, its weight is redistributed and the result is marked "degraded" with a wider uncertainty band instead of failing outright. When models strongly disagree, that disagreement itself widens the reported uncertainty band.',
-      tags: ['Parallel inference', 'Graceful degradation', 'Disagreement detection', 'Weight redistribution']
+      title: 'AI models', icon: '01',
+      body: 'Several image classifiers, trained on real and generated pictures, look at the image at the same time. One that is far off cannot decide alone. When one does not answer, the others carry on and the range gets wider. It also gets wider when they disagree.',
+      tags: ['Asked at the same time', 'Carries on without one', 'Disagreement widens the range']
     },
     {
       title: 'Server-side EXIF forensics', icon: '02',
@@ -303,19 +315,19 @@ export default function Home() {
       tags: ['12+ fields checked', 'AI software signatures', 'Adaptive weighting', 'Tamper awareness']
     },
     {
-      title: 'Pixel & JPEG structure forensics', icon: '03',
-      body: 'A corrected 2-D FFT measures the radial frequency spectrum: GAN upsampling leaves periodic fingerprints, diffusion output has characteristic mid-frequency deficits, while real photos follow a natural 1/f power law. We also measure block texture variance and inspect the JPEG container for recompression traces and quantization-table anomalies.',
-      tags: ['2-D FFT spectrum', '1/f power law', 'Texture variance', 'JPEG quantization tables']
+      title: 'Pixels and file structure', icon: '03',
+      body: 'The middle of the picture is measured at its own resolution. In photographs fine detail gets weaker at a steady rate, so a very different rate stands out. We also look for a perfectly regular grid, which the enlarging layers of a generator can leave, and read how the JPEG was saved: cameras and Photoshop use compression tables of their own.',
+      tags: ['Frequency spectrum', 'Repeating grids', 'Unused brightness levels', 'JPEG tables']
     },
     {
-      title: 'PRNU sensor noise & compression forensics', icon: '04',
-      body: 'Every camera sensor leaves a unique photo-response non-uniformity (PRNU) fingerprint. We extract the high-frequency residual and measure its strength and spatial consistency — generator output has an absent or unnaturally uniform noise floor. We also parse JPEG quantization tables to detect double-compression (re-saves typical of camera/editing chains) and test 8×8 block-boundary periodicity, which smooth diffusion output lacks.',
-      tags: ['PRNU residual map', 'Regional noise consistency', 'Double-compression detection', '8×8 block periodicity']
+      title: 'Grain', icon: '04',
+      body: 'A camera sensor adds fine noise to every part of a photo. We take away the smooth picture and measure what is left. A picture without any grain stands out, and a region with much less grain than the rest may have been painted in or pasted.',
+      tags: ['Grain strength', 'Grain per region', 'Feeds the heatmap']
     },
     {
-      title: 'Anatomy plausibility checks', icon: '05',
-      body: 'Generative models still stumble on faces and hands. Using skin-tone segmentation we locate face regions, then test eye symmetry, vertical alignment and local warp patterns; hand-shaped blobs are checked for finger-count and geometry anomalies. Every suspicious region is returned as a normalized box so it can be drawn directly on the image as a heatmap overlay.',
-      tags: ['Face region detection', 'Eye symmetry & warping', 'Hand blob geometry', 'Boxed evidence for overlays']
+      title: 'Anatomy checks', icon: '05',
+      body: 'When there is a large face in the picture, we compare the eyes, look at the teeth, and count the fingers of a hand held up next to it. Anything odd is drawn as a box on the picture.',
+      tags: ['Eyes', 'Teeth', 'Fingers', 'Boxes on the picture']
     },
     {
       title: 'Region-level saliency heatmap', icon: '06',
@@ -328,9 +340,9 @@ export default function Home() {
       tags: ['Up to 16 keyframes', 'Noise-floor evolution', 'Texture drift & jumps', '/api/video endpoint']
     },
     {
-      title: 'Cryptographic provenance: C2PA & SynthID', icon: '08',
-      body: 'We scan containers for C2PA content credentials (signed chains from Adobe, Truepic cameras…), Google DeepMind SynthID watermarks (Gemini/Imagen), GLIGEN tree-rings, XMP Generator fields written by GPT-image, and IPTC AI-tags used by stock platforms. A verified C2PA "captured by camera" manifest is near-proof of authenticity; an AI-signed one is near-proof of generation. Browse any past upload\'s raw provenance findings at /provenance.',
-      tags: ['C2PA manifests', 'SynthID markers', 'GLIGEN detection', 'XMP / IPTC scans']
+      title: 'Where the file says it came from', icon: '08',
+      body: 'Many AI tools label what they make. We read Content Credentials (C2PA), the IPTC label for AI-made pictures that OpenAI, Adobe and Google write, and the prompt and settings that Stable Diffusion and ComfyUI save in a PNG. When the file itself says that AI made it, that settles the result. The full list for any file is on the provenance page.',
+      tags: ['Content Credentials', 'IPTC AI label', 'Saved prompts', 'Software name']
     },
     {
       title: 'Dimension heuristics', icon: '09',
@@ -358,7 +370,7 @@ export default function Home() {
               </h1>
 
               <p style={{ color: inkSoft, fontSize: 'clamp(1rem,2vw,1.15rem)', maxWidth: '600px', margin: '0 auto 2.25rem', lineHeight: 1.75 }}>
-                Upload a file or paste a URL. IsItAI runs nine detection layers — machine-learning classifiers, EXIF metadata, pixel forensics, PRNU sensor noise, anatomy checks, provenance standards like C2PA, plus temporal analysis for animated GIFs and video keyframes — then explains its answer in plain language, including when it isn&apos;t sure. Also available for <Link href="/isitext" style={{ color: ink, textDecoration: 'underline', textUnderlineOffset: '3px' }}>text</Link> and <Link href="/isitaudio" style={{ color: ink, textDecoration: 'underline', textUnderlineOffset: '3px' }}>audio</Link>.
+                Upload a file or paste a URL. IsItAI runs nine detection layers — machine-learning classifiers, EXIF metadata, pixel forensics, sensor grain, anatomy checks, provenance standards like C2PA, plus temporal analysis for animated GIFs and video keyframes — then explains its answer in plain language, including when it isn&apos;t sure. Also available for <Link href="/isitext" style={{ color: ink, textDecoration: 'underline', textUnderlineOffset: '3px' }}>text</Link> and <Link href="/isitaudio" style={{ color: ink, textDecoration: 'underline', textUnderlineOffset: '3px' }}>audio</Link>.
               </p>
 
               <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', justifyContent: 'center', marginBottom: '3.5rem' }}>
@@ -373,7 +385,7 @@ export default function Home() {
               </div>
 
               <ul style={{ listStyle: 'none', padding: 0, margin: '0 auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(190px,1fr))', gap: '0 2rem', width: '100%', maxWidth: '880px', borderTop: `1px solid ${border}`, paddingTop: '1.5rem', textAlign: 'left' }}>
-                {[['ML ensemble', 'with graceful model failover'], ['Nine forensic layers', 'EXIF · FFT · PRNU · anatomy · C2PA'], ['GIF & video forensics', '16-keyframe temporal analysis'], ['Text & audio detectors', 'sibling tools, same pipeline'], ['Uncertainty bands', 'we say so when we are unsure'], ['Local-only mode', 'nothing leaves your device']].map(([v, l]) => (
+                {[['ML ensemble', 'with graceful model failover'], ['Nine forensic layers', 'EXIF · pixels · grain · anatomy · C2PA'], ['GIF & video forensics', '16-keyframe temporal analysis'], ['Text & audio detectors', 'sibling tools, same pipeline'], ['Uncertainty bands', 'we say so when we are unsure'], ['Local-only mode', 'nothing leaves your device']].map(([v, l]) => (
                   <li key={v} style={{ padding: '0.5rem 0' }}>
                     <span style={{ fontWeight: 600, fontSize: '0.92rem', color: ink }}>{v}</span>
                     <span style={{ display: 'block', color: inkFaint, fontSize: '0.82rem', marginTop: '2px' }}>{l}</span>
@@ -392,10 +404,10 @@ export default function Home() {
                   ['Survives outages', 'Model failover with weight redistribution.', 'If an inference model is cold, rate-limited, or down, its weight is redistributed across the remaining models and the result is clearly marked "degraded" with a wider band — rather than crashing or silently returning a wrong number.'],
                   ['Private by design', 'Images are analyzed transiently and never stored.', 'Bytes live in memory only, results are keyed by SHA-256 hash, and shareable reports contain numbers and text — never the image itself. Local-only mode goes further: analysis runs entirely in your browser.'],
                   ['URL and batch mode', 'Paste a link or drop up to ten files at once.', 'Built for fact-checkers working through a thread of suspicious images. URLs are fetched server-side (bypassing CORS) with SSRF guards; batches run sequentially with per-item status and one-click drill-in.'],
-                  ['Shareable reports', 'A privacy-safe link to any verdict.', 'Generate a report URL that shows the score, uncertainty band, and every detected signal — no image attached, expires after seven days. Safe to paste into a newsroom Slack or a dispute thread.'],
+                  ['Shareable reports', 'A privacy-safe link to any verdict.', 'Generate a report URL that shows the score, uncertainty band, and every detected signal — no image attached, and the link stops working after seven days. Safe to paste into a newsroom Slack or a dispute thread.'],
                   ['Animated GIF & video', 'Temporal forensics across keyframes.', 'Upload an animated GIF and we sample up to 16 keyframes: generated video re-uses the same synthetic grain frame-to-frame, so a frozen noise floor, identical texture statistics or interpolated luminance jumps push the score. The same per-frame engine powers /api/video for mp4/webm keyframes.'],
-                  ['Sensor-noise forensics', 'PRNU, double compression, block periodicity.', 'Real camera sensors imprint a unique noise fingerprint (PRNU). We measure that residual, detect JPEG double-compression traces from the quantization tables, and check 8×8 block periodicity — smooth generator output lacks it. Anatomy checks flag warped eyes, asymmetric features and malformed hands with heatmap boxes.'],
-                  ['Text & audio too', 'Same fusion, different medium.', 'The AI text detector measures burstiness, type-token ratio and LLM cliché fingerprints; the audio detector decodes waveforms to find TTS/voice-clone tells — over-clean high-frequency rolloff, unnatural silence floors, vocoder artifacts. Both share the score-band-verdict architecture of the image analyzer.'],
+                  ['Grain and patterns', 'What the sensor leaves, and what a generator leaves.', 'Camera sensors add fine grain to every part of a photo. We measure it over the whole picture, and look for the regular grid that generators and AI upscalers can leave.'],
+                  ['Text & audio too', 'The same clear results for writing and sound.', 'The text detector looks at sentence rhythm, word choice and stock phrases, and asks a trained classifier. The audio detector reads the waveform and the file. Both give a score, a range and the reasons.'],
                 ].map(([title, teaser, more], fi) => (
                   <FeatureCard key={title} title={title} teaser={teaser} more={more} index={fi} inView={featuresInView} />
                 ))}
@@ -477,6 +489,7 @@ export default function Home() {
                 onDrop={e => { e.preventDefault(); setIsDragging(false); handleFile(e.dataTransfer.files[0]) }}>
                 {imagePreview ? (
                   <div style={{ position: 'relative' }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element -- a local preview, which next/image cannot improve */}
                     <img src={imagePreview} alt="The image you selected, shown as a preview" style={{ width: '100%', maxHeight: '320px', objectFit: 'cover', display: 'block' }} />
                     {scanAnim && (
                       <div style={{ position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' }} aria-hidden="true">
@@ -536,6 +549,7 @@ export default function Home() {
                   <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
                     {batchFiles.map((b, i) => (
                       <li key={i} style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '8px 10px', background: '#fff', border: `1px solid ${border}`, borderRadius: '6px', marginBottom: '6px', fontSize: '0.8rem' }}>
+                        {/* eslint-disable-next-line @next/next/no-img-element -- as above */}
                         {b.preview ? <img src={b.preview} alt="" style={{ width: 34, height: 34, objectFit: 'cover', borderRadius: 4 }} /> : <span style={{ width: 34, height: 34, borderRadius: 4, background: surface, border: `1px solid ${border}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.7rem', color: inkFaint }}>URL</span>}
                         <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: inkSoft }}>{b.name}</span>
                         {b.status === 'queued' && <span style={{ color: inkFaint }}>queued</span>}
@@ -686,7 +700,7 @@ export default function Home() {
                 {isLoading ? `Analyzing ${batchIndex + 1}/${batchFiles.length}…` : `Analyze ${batchFiles.length || ''} image${batchFiles.length === 1 ? '' : 's'}`}
               </button>
             ) : mode === 'url' ? (
-              <button data-auto-detect onClick={handleDetect} disabled={isLoading}
+              <button onClick={handleDetect} disabled={isLoading}
                 style={{ width: '100%', background: isLoading ? '#e4e4e4' : ink, border: 'none', color: isLoading ? '#9a9a9a' : '#fff', padding: '1rem', borderRadius: '6px', fontSize: '0.95rem', fontWeight: 600, cursor: isLoading ? 'wait' : 'pointer', minHeight: '52px', fontFamily: 'inherit' }}>
                 {isLoading ? 'Fetching & analyzing…' : result ? 'Analyze another URL' : 'Detect this URL'}
               </button>

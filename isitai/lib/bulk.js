@@ -1,19 +1,20 @@
 // ─── Bulk audit engine (journalists / moderators) ────────────────────────────
 // CSV in (one URL per line, optional header "url"), parallel detection with a
-// bounded worker pool, JSON/CSV out. Requires ISITAI_API_KEY on the request —
-// this is the paid-team surface; free tier stays single-image.
+// bounded worker pool, JSON/CSV out.
 
-import { analyzeImage, MAX_BYTES } from './analyze'
-import { fetchImageFromUrl } from './fetchImage'
+import { analyzeImage, MAX_BYTES } from './analyze.js'
+import { fetchImageFromUrl } from './fetchImage.js'
+
+export const MAX_ROWS = () => Number(process.env.BULK_MAX_ROWS || 50)
 
 export function parseCsv(text) {
   return text.split(/\r?\n/)
     .map(l => l.trim())
     .filter(Boolean)
     .filter((l, i) => !(i === 0 && /^url\s*(,.*)?$/i.test(l)))
-    .map(l => l.split(',')[0].trim())
+    .map(l => (/^"([^"]*)"/.exec(l)?.[1] ?? l.split(/[,;\t]/)[0]).trim())
     .filter(u => /^https?:\/\//i.test(u))
-    .slice(0, Number(process.env.BULK_MAX_ROWS || 50))
+    .slice(0, MAX_ROWS())
 }
 
 async function pool(items, concurrency, fn) {
@@ -50,7 +51,8 @@ export async function runBulkAudit(urls) {
 }
 
 export function toCsv(rows) {
-  const head = 'url,score,verdict,confidence,degraded,top_signals,sha256,permalink,analyzed_at'
-  const esc = s => `"${String(s ?? '').replace(/"/g, '""')}"`
-  return [head, ...rows.map(r => [esc(r.url), r.score ?? '', esc(r.verdict), esc(r.confidence), r.degraded, esc((r.topSignals || []).join('; ')), esc(r.sha256), esc(r.permalink), esc(r.analyzedAt)].join(','))].join('\n')
+  const head = 'url,score,verdict,confidence,degraded,top_signals,sha256,permalink,analyzed_at,error'
+  // A cell that starts with = + - @ would run as a formula in a spreadsheet.
+  const esc = s => `"${String(s ?? '').replace(/^(?=[=+\-@\t\r])/, "'").replace(/"/g, '""')}"`
+  return [head, ...rows.map(r => [esc(r.url), r.score ?? '', esc(r.verdict), esc(r.confidence), r.degraded, esc((r.topSignals || []).join('; ')), esc(r.sha256), esc(r.permalink), esc(r.analyzedAt), esc(r.error)].join(','))].join('\n')
 }

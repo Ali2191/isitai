@@ -17,6 +17,9 @@ export default function HeatmapOverlay({ src, result, maxShow = 320, alt = 'Anal
   const hasOverlay = !!saliency?.cells?.length || anatomyBoxes.length > 0
   if (!src || !hasOverlay) return null
 
+  // The grid covers the whole picture, so the frame has the picture's own shape.
+  const { width, height } = result?.imageDimensions || {}
+  const ratio = width && height ? width / height : 4 / 3
   const G = saliency?.grid || 8
   const cells = saliency?.cells || []
   const vmark = v => (v >= 0.66 ? 'high' : v >= 0.4 ? 'med' : 'low')
@@ -27,7 +30,7 @@ export default function HeatmapOverlay({ src, result, maxShow = 320, alt = 'Anal
         backgroundSize: `${100 / Math.max(focus.w, 0.05)}% ${100 / Math.max(focus.h, 0.05)}%`,
         backgroundPosition: `${(focus.x / Math.max(1 - focus.w, 0.001)) * 100}% ${(focus.y / Math.max(1 - focus.h, 0.001)) * 100}%`,
       }
-    : { position: 'absolute', inset: 0, backgroundImage: `url(${src})`, backgroundSize: 'cover', backgroundPosition: 'center' }
+    : { position: 'absolute', inset: 0, backgroundImage: `url(${src})`, backgroundSize: '100% 100%' }
 
   return (
     <div style={{ marginTop: 10, border: '1px solid #e3e3e3', borderRadius: 8, overflow: 'hidden' }}>
@@ -39,7 +42,7 @@ export default function HeatmapOverlay({ src, result, maxShow = 320, alt = 'Anal
         </span>
       </div>
 
-      <div style={{ position: 'relative', width: '100%', maxHeight: maxShow, aspectRatio: '4 / 3' }} role="img" aria-label={alt}>
+      <div style={{ position: 'relative', width: `min(100%, ${Math.round(maxShow * ratio)}px)`, margin: '0 auto', aspectRatio: String(ratio) }} role="img" aria-label={alt}>
         <div style={zoomStyle} />
         {show && (
           <div style={{ position: 'absolute', inset: 0, display: 'grid', gridTemplateColumns: `repeat(${G},1fr)`, gridTemplateRows: `repeat(${G},1fr)` }}>

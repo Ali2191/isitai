@@ -17,6 +17,7 @@ export async function POST(request) {
     const result = await compareImages(Buffer.from(await original.arrayBuffer()), Buffer.from(await suspected.arrayBuffer()), original.type, suspected.type)
     return Response.json({ ...result, rateRemaining: rl.remaining })
   } catch (error) {
+    if (/unsupported image|Input buffer/i.test(error?.message)) return Response.json({ error: 'One of the files could not be read as an image' }, { status: 415 })
     return Response.json({ error: String(error?.message || error).slice(0, 200) }, { status: 500 })
   }
 }

@@ -1,4 +1,4 @@
-import { parseCsv, runBulkAudit, toCsv } from '../../../lib/bulk'
+import { parseCsv, runBulkAudit, toCsv, MAX_ROWS } from '../../../lib/bulk'
 import { rateLimit, getClientIp, rateLimitResponse } from '../../../lib/rateLimit'
 import { record, note } from '../../../lib/metrics'
 
@@ -17,8 +17,8 @@ export async function POST(request) {
 
     const body = await request.text()
     let urls
-    try { urls = JSON.parse(body).urls } catch { /* csv below */ }
-    if (!Array.isArray(urls)) urls = parseCsv(body)
+    try { urls = JSON.parse(body)?.urls } catch { /* csv below */ }
+    urls = Array.isArray(urls) ? urls.filter(url => typeof url === 'string').slice(0, MAX_ROWS()) : parseCsv(body)
     if (!urls.length) return Response.json({ error: 'No URLs found. Send CSV (one http(s) URL per line) or {"urls": [...]}.' }, { status: 400 })
 
     const rows = await runBulkAudit(urls)
@@ -29,7 +29,7 @@ export async function POST(request) {
     try {
       const { appendFile, mkdir } = await import('fs/promises')
       const { join } = await import('path')
-      const dir = process.env.DATA_DIR || join(process.cwd(), '.data')
+      const dir = process.env.DATA_DIR || join(/* turbopackIgnore: true */ process.cwd(), '.data')
       await mkdir(dir, { recursive: true })
       await appendFile(join(dir, 'bulk-audit.log'), JSON.stringify({ at: new Date().toISOString(), n: rows.length, summary: rows.map(r => ({ u: r.url, s: r.score, v: r.verdict })) }) + '\n')
     } catch { /* read-only fs: skip logging rather than fail the job */ }

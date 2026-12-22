@@ -1,170 +1,147 @@
-"""IsItAI self-hosted detection worker (FastAPI).
+"""Hosts AI detection models for IsItAI on your own machine.
 
-Deploy on Modal / RunPod free tier and point the web app at it with:
-    MODEL_WORKER_URL=https://<your-worker-url>  MODEL_WORKER_TOKEN=<secret>
+    GET  /health          which models are set up
+    POST /classify        an image file             -> {"aiScore": 0-100, "model": ...}
+    POST /text-classify   {"text": "..."}           -> the same
+    POST /audio-classify  32-bit float samples, mono, 16 kHz -> the same
 
-Endpoints
-  GET  /health          -> {ok, models:[...]}      (consumed by the health feed at /api/status)
-  POST /classify        image bytes -> {aiScore}    CNNDet-style ensemble
-  POST /synthid         image bytes -> {detected}   SynthID detector (optional)
-  POST /text-classify   {text}      -> {aiScore}    Hive-adjacent RoBERTa
-  POST /audio-classify  raw PCM f32 little-endian body -> {aiScore}
-
-Models load lazily on first request so cold starts stay small; every endpoint
-degrades honestly (503) instead of guessing.
+Set WORKER_TOKEN to the same value as MODEL_WORKER_TOKEN in the web app. A model is downloaded the first time
+it is used.
 """
+
 from __future__ import annotations
 
+import hmac
 import io
 import os
-import time
-from typing import Any
+import re
+from functools import cache
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-APP_VERSION = "1.0.0"
-TOKEN = os.environ.get("WORKER_TOKEN", "")  # must match MODEL_WORKER_TOKEN
+IMAGE_MODELS = "haywoodsloan/ai-image-detector-deploy,Ateeqq/ai-vs-human-image-detector,umm-maybe/AI-image-detector"
+AI_LABEL = re.compile(
+    r"ai|ai[-_ ]?(generated|image|made)|artificial|fake|generated|deepfake|synthetic|spoof", re.IGNORECASE
+)
+MAX_BYTES = 25 * 1024 * 1024
 
-app = FastAPI(title="IsItAI model worker", version=APP_VERSION)
-
-_cache: dict[str, Any] = {}
-
-
-def _auth(request: Request) -> None:
-    if not TOKEN:
-        return
-    if request.headers.get("authorization", "") != f"Bearer {TOKEN}":
-        raise HTTPException(401, "bad token")
+app = FastAPI(title="IsItAI model worker")
 
 
-def _pipe(model_id: str):
-    """Load a HF transformers pipeline once per process."""
-    key = model_id
-    if key not in _cache:
-        from transformers import pipeline  # heavy import deferred
-
-        _cache[key] = pipeline(
-            "image-classification",
-            model=model_id,
-            device=-1,  # CPU default; set to 0 for GPU on RunPod/Modal
-        )
-    return _cache[key]
+def models(variable: str, default: str) -> list[str]:
+    return [name.strip() for name in (os.environ.get(variable) or default).split(",") if name.strip()]
 
 
-# AI-vs-real image classifiers worth self-hosting (swap freely via env):
-DEFAULT_MODELS = [
-    m.strip()
-    for m in os.environ.get(
-        "WORKER_MODELS",
-        "umm-maybe/AI-image-detector,Warwick-DPP/ai-image-detection",
-    ).split(",")
-    if m.strip()
-]
+def image_models() -> list[str]:
+    return models("WORKER_MODELS", IMAGE_MODELS)
 
 
-class TextIn(BaseModel):
+def text_models() -> list[str]:
+    return models("WORKER_TEXT_MODEL", "fakespot-ai/roberta-base-ai-text-detection-v1")
+
+
+def audio_models() -> list[str]:
+    return models("WORKER_AUDIO_MODEL", "mo-thecreator/Deepfake-audio-detection")
+
+
+@cache
+def load(task: str, model: str):
+    from transformers import pipeline  # takes a few seconds, so only when it is needed
+
+    return pipeline(task, model=model, device=int(os.environ.get("WORKER_DEVICE", "-1")))
+
+
+def ai_share(answer: list) -> float:
+    """How sure the model is that AI made it, from 0 to 1. Models name their two answers differently."""
+    labels = answer[0] if answer and isinstance(answer[0], list) else answer
+    for entry in labels:
+        if AI_LABEL.fullmatch(entry["label"]):
+            return float(entry["score"])
+    if len(labels) == 1:
+        return 1 - float(labels[0]["score"])
+    raise ValueError(f"no known label in {[entry['label'] for entry in labels]}")
+
+
+def ask(task: str, names: list[str], content, **options) -> dict:
+    """The average answer of the models that work."""
+    scores: dict[str, float] = {}
+    errors: dict[str, str] = {}
+    for name in names:
+        try:
+            scores[name] = ai_share(load(task, name)(content, top_k=None, **options))
+        except Exception as error:  # one broken model must not stop the others
+            errors[name] = f"{type(error).__name__}: {error}"[:200]
+    if not scores:
+        raise HTTPException(503, {"message": "no model answered", "errors": errors})
+    return {
+        "aiScore": round(100 * sum(scores.values()) / len(scores), 1),
+        "model": ", ".join(scores),
+        "perModel": {name: round(100 * score, 1) for name, score in scores.items()},
+        "errors": errors,
+    }
+
+
+def check_token(request: Request) -> None:
+    token = os.environ.get("WORKER_TOKEN", "")
+    given = request.headers.get("authorization", "")
+    if token and not hmac.compare_digest(given.encode(), f"Bearer {token}".encode()):
+        raise HTTPException(401, "wrong token")
+
+
+async def read(request: Request) -> bytes:
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > MAX_BYTES:
+            raise HTTPException(413, "too large")
+    return bytes(data)
+
+
+class Text(BaseModel):
     text: str
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"ok": True, "version": APP_VERSION, "models": DEFAULT_MODELS}
+    return {"ok": True, "image": image_models(), "text": text_models(), "audio": audio_models()}
 
 
 @app.post("/classify")
-async def classify(request: Request) -> JSONResponse:
-    _auth(request)
-    data = await request.body()
-    if len(data) < 100:
-        raise HTTPException(400, "image body too small")
+async def classify(request: Request) -> dict:
+    check_token(request)
+    data = await read(request)
+    from PIL import Image
+
     try:
-        from PIL import Image
-
-        img = Image.open(io.BytesIO(data)).convert("RGB")
-    except Exception:
-        raise HTTPException(422, "could not decode image")
-
-    scores: list[float] = []
-    errors: list[str] = []
-    for mid in DEFAULT_MODELS:
-        try:
-            pipe = _pipe(mid)
-            out = pipe(img)[0]
-            label = str(out["label"]).lower()
-            p = float(out["score"])
-            # normalize so that higher == more likely AI regardless of class order
-            ai_p = p if ("ai" in label or "generated" in label or "diffusion" in label or "fake" in label) else 1.0 - p
-            scores.append(ai_p)
-        except Exception as e:  # keep other models alive
-            errors.append(f"{mid}: {e}")
-    if not scores:
-        raise HTTPException(503, f"no models available: {errors}")
-    return JSONResponse(
-        {
-            "aiScore": round(sum(scores) / len(scores), 4),
-            "perModel": scores,
-            "errors": errors,
-            "tookMs": int(time.time() * 1000 % 10_000),
-        }
-    )
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+    except Exception as error:
+        raise HTTPException(422, "this is not an image") from error
+    return await run_in_threadpool(ask, "image-classification", image_models(), image)
 
 
 @app.post("/text-classify")
-async def text_classify(body: TextIn, request: Request) -> JSONResponse:
-    _auth(request)
-    model_id = os.environ.get("TEXT_MODEL", "huggingface/hub-models-roberta-base-openai-detector")
-    try:
-        if "text_pipe" not in _cache:
-            from transformers import pipeline
-
-            _cache["text_pipe"] = pipeline("text-classification", model=os.environ.get("TEXT_MODEL_ID", "roberta-large-openai-detector"), device=-1)
-        out = _cache["text_pipe"](body.text[:5000])[0]
-        label = str(out["label"]).lower()
-        p = float(out["score"])
-        ai_p = p if "ai" in label or "generated" in label else 1.0 - p
-        return JSONResponse({"aiScore": round(ai_p, 4), "model": model_id})
-    except Exception as e:
-        raise HTTPException(503, f"text model unavailable: {e}")
+async def text_classify(body: Text, request: Request) -> dict:
+    check_token(request)
+    if not body.text.strip():
+        raise HTTPException(400, "the text is empty")
+    return await run_in_threadpool(ask, "text-classification", text_models(), body.text[:20_000], truncation=True)
 
 
 @app.post("/audio-classify")
-async def audio_classify(request: Request) -> JSONResponse:
-    """Raw float32 little-endian PCM mono @16k body (client reslices audio).
-
-    Wraps the array into mel-spectrogram features and runs an ASVspoof-style
-    classifier when WORKER_AUDIO_MODEL is set; otherwise returns 503 so the
-    main app falls back to its statistical DSP heuristics honestly.
-    """
-    _auth(request)
-    model_id = os.environ.get("WORKER_AUDIO_MODEL", "")
-    if not model_id:
-        raise HTTPException(503, "no audio model configured")
+async def audio_classify(request: Request) -> dict:
+    check_token(request)
+    data = await read(request)
     import numpy as np
 
-    raw = await request.body()
-    samples = np.frombuffer(raw, dtype="<f4")
-    if samples.size < 1600:
-        raise HTTPException(400, "audio too short")
-    try:
-        key = f"audio:{model_id}"
-        if key not in _cache:
-            from transformers import pipeline
-
-            _cache[key] = pipeline("audio-classification", model=model_id, device=-1)
-        out = _cache[key](samples.tolist(), sampling_rate=16000)[0]
-        label = str(out["label"]).lower()
-        p = float(out["score"])
-        ai_p = p if "spoof" in label or "fake" in label or "synth" in label else 1.0 - p
-        return JSONResponse({"aiScore": round(ai_p, 4)})
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(503, f"audio model error: {e}")
+    if len(data) % 4 or len(data) < 1600 * 4:
+        raise HTTPException(400, "send at least 0.1 seconds of 32-bit float samples at 16 kHz")
+    samples = {"raw": np.frombuffer(data, dtype="<f4").copy(), "sampling_rate": 16000}
+    return await run_in_threadpool(ask, "audio-classification", audio_models(), samples)
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8000")))

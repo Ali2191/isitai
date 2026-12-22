@@ -1,8 +1,8 @@
-# IsItAI Chrome/Firefox extension
+# IsItAI for Chrome and Firefox
 
-Load unpacked:
-1. Chrome → `chrome://extensions` → enable Developer mode → "Load unpacked" → select this folder.
-2. Firefox → `about:debugging` → "Load Temporary Add-on" → pick `manifest.json` (MV3 is supported).
+Right-click an image on any website and choose **Detect with IsItAI**. The result opens in a new tab.
 
-Right-click any image on the web → **Detect with IsItAI** → opens the full forensic
-report (URL mode) with heatmap overlay, signals and shareable evidence link.
+- Chrome: open `chrome://extensions`, turn on Developer mode, click **Load unpacked** and pick this folder.
+- Firefox 121 or newer: open `about:debugging`, click **This Firefox**, then **Load Temporary Add-on**, and pick `manifest.json`.
+
+It only asks for the permission to add a menu entry, and sees no page content. To use your own copy of the site, change `SITE` in `background.js` and `popup.js`.

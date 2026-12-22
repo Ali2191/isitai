@@ -1,41 +1,33 @@
-"""Deploy the IsItAI worker on Modal's free tier:
+"""Puts the worker on Modal:
 
     pip install modal && modal setup
-    modal deploy worker/modal_deploy.py
+    modal secret create isitai-worker WORKER_TOKEN=<a long random text>
+    modal deploy modal_deploy.py
 
-Then set on the web app:
-    MODEL_WORKER_URL=https://<user>--isitai-worker.modal.run
-    MODEL_WORKER_TOKEN=<same secret as WORKER_TOKEN below>
+Modal prints the address. Set it as MODEL_WORKER_URL in the web app, and the token as MODEL_WORKER_TOKEN.
 """
+
 import modal
 
 image = (
-    modal.Image.debian_slim(python_version="3.11")
+    modal.Image.debian_slim(python_version="3.13")
     .pip_install_from_requirements("requirements.txt")
+    .env({"HF_HOME": "/models"})
+    .add_local_python_source("main")
 )
-
 app = modal.App("isitai-worker", image=image)
-
-with image.imports():
-    from main import app as fastapi_app  # noqa: F401
 
 
 @app.function(
     cpu=2,
     memory=8192,
-    timeout=120,
-    scaledown_window=300,     # scale to zero between requests — free-tier friendly
-    secrets=[modal.Secret.from_name("isitai-worker-secret")],
+    timeout=300,
+    scaledown_window=300,
+    secrets=[modal.Secret.from_name("isitai-worker")],
+    volumes={"/models": modal.Volume.from_name("isitai-models", create_if_missing=True)},
 )
-@modal.fastapi_endpoint(method="POST")
-def worker():
-    pass  # placeholder; real serving uses the decorator below
-
-
-# Serve the whole FastAPI app as one web endpoint:
-@app.function(cpu=2, memory=8192, timeout=120, scaledown_window=300)
 @modal.asgi_app()
 def web():
-    from main import app as fa
+    from main import app as worker
 
-    return fa
+    return worker

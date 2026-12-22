@@ -3,11 +3,12 @@
 // the image itself (privacy guarantee). Entries expire after TTL_MS.
 
 import { createHash } from 'crypto'
+import { shared } from './shared.js'
 
 const MAX_ENTRIES = 300
 const TTL_MS = 10 * 60 * 1000 // 10 minutes
 
-const store = new Map() // hash -> { value, expiresAt }
+const store = shared('cache', () => new Map()) // hash -> { value, expiresAt }
 
 export function hashImage(buffer) {
   return createHash('sha256').update(buffer).digest('hex')

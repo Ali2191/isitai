@@ -23,7 +23,7 @@ export default function HowToDetect() {
       ]} />
 
       <H2>2. Look for cryptographic provenance: C2PA and Content Credentials</H2>
-      <P>C2PA is an open standard for signed image provenance. Adobe Lightroom, Nikon and Sony cameras, and Leica's Nocturne now embed signed manifests that survive editing. Files with a valid C2PA "captured with a camera" claim are about as trustworthy as it gets; ones signed by an AI tool are confessed generations. Verify at contentcredentials.org/verify, or just upload to IsItAI — we parse C2PA boxes automatically.</P>
+      <P>C2PA is an open standard for signed image provenance. Adobe Lightroom, Nikon and Sony cameras, and Leica&apos;s Nocturne now embed signed manifests that survive editing. Files with a valid C2PA &quot;captured with a camera&quot; claim are about as trustworthy as it gets; ones signed by an AI tool are confessed generations. Verify at contentcredentials.org/verify, or just upload to IsItAI — we parse C2PA boxes automatically.</P>
 
       <H2>3. Watermarks: SynthID, GLIGEN, and IPTC AI tags</H2>
       <UL items={[
@@ -46,10 +46,10 @@ export default function HowToDetect() {
       <P>Generators emit standard canvas sizes: 1024×1024, 1024×1792, 1344×768, 1008×1776, or anything divisible by 64/128 with no sensor explanation. Real cameras output sensor-native resolutions like 4032×3024 or 6000×4000.</P>
 
       <H2>6. Use an automated multi-signal detector</H2>
-      <P>Manual checks miss things and false-flag social-media re-uploads. IsItAI fuses all five evidence classes above — ML classifier ensemble, server-side EXIF parsing, C2PA/SynthID scans, JPEG container forensics, and 2-D FFT pixel analysis — into one score with an honest uncertainty band, and explains every flagged signal in plain English. It's free, needs no account, and never stores your images.</P>
+      <P>Manual checks miss things and false-flag social-media re-uploads. IsItAI fuses all five evidence classes above — ML classifier ensemble, server-side EXIF parsing, C2PA scans, JPEG container forensics, and 2-D FFT pixel analysis — into one score with an honest uncertainty band, and explains every flagged signal in plain English. It&apos;s free, needs no account, and never stores your images.</P>
 
       <H2>What detectors still get wrong</H2>
-      <P>No tool is perfect. Heavy recompression (WhatsApp, screenshots) erases pixel evidence; AI-then-photoshopped hybrids sit in the middle; and detectors trained on older generators under-flag the newest ones. That's why we publish uncertainty bands instead of pretending to certainty, and why "no strong indicators" ≠ "proof it's real."</P>
+      <P>No tool is perfect. Heavy recompression (WhatsApp, screenshots) erases pixel evidence; AI-then-photoshopped hybrids sit in the middle; and detectors trained on older generators under-flag the newest ones. That&apos;s why we publish uncertainty bands instead of pretending to certainty, and why &quot;no strong indicators&quot; ≠ &quot;proof it&apos;s real.&quot;</P>
     </ContentShell>
   )
 }

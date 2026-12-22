@@ -1,26 +1,9 @@
-// ─── PRNU / sensor-noise & JPEG double-compression forensics ────────────────
-// Two of the strongest forensic signals separating camera photos from
-// GAN/diffusion output:
+// Grain and compression.
 //
-//  1. PRNU (Photo Response Non-Uniformity): every physical sensor carries a
-//     fixed high-frequency noise fingerprint. We estimate it as a Wiener-style
-//     high-pass residual and check whether its energy is spatially CONSISTENT
-//     across image regions. Generated images have no coherent PRNU — or a
-//     patchwork one after inpainting/upscaling.
-//
-//  2. JPEG double-compression: re-saving a baseline JPEG at quality Q writes
-//     DQT tables quantized to multiples of Q. Camera→editor→platform chains
-//     leave this signature; diffusion pipelines usually emit single-generation
-//     tables (or PIL/ffmpeg flat tables). We also measure 8×8 block-boundary
-//     periodicity which doubles as tampering/localization evidence.
-
-import FFT from 'fft.js'
-
-const _fftCache = new Map()
-function fftFor(size) {
-  if (!_fftCache.has(size)) _fftCache.set(size, new FFT(size))
-  return _fftCache.get(size)
-}
+//  1. Grain: a camera sensor adds fine noise to every part of a photo. We take away the smooth picture and
+//     measure what is left, and how evenly it is spread. A part with much less of it was often pasted or painted in.
+//  2. JPEG tables: every JPEG says how strongly it was compressed. Cameras and Photoshop write tables of
+//     their own; most other software uses the standard ones.
 
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
 function sig(label, suspicious) { return { label, suspicious: !!suspicious } }
@@ -121,9 +104,9 @@ export function parseDqtSegments(buf) {
           const pq = buf[p++]
           const prec = pq >> 4
           const id = pq & 0x0f
-          const n = prec === 1 ? 128 : 64
+          const n = prec === 1 ? 128 : 64 // bytes
           const table = []
-          for (let i = 0; i < n / 2; i++) {
+          for (let i = 0; i < 64; i++) {
             table.push(prec === 1 ? (buf[p + 2 * i] << 8) | buf[p + 2 * i + 1] : buf[p + i])
           }
           out.push({ id, precision: prec, table })
@@ -136,158 +119,53 @@ export function parseDqtSegments(buf) {
   return out
 }
 
-/** Heuristic: was this JPEG re-saved by a second encoder?
- *  A quality value Q divides most entries of a "double-compressed" table. */
-function detectDoubleCompression(tables) {
-  const results = []
-  for (const t of tables) {
-    const vals = t.table.filter(v => v > 0)
-    if (vals.length < 32) continue
-    let bestQ = 0, bestFrac = 0
-    for (let q = 50; q <= 95; q++) {
-      let div = 0
-      for (const v of vals) if (v % q === 0) div++
-      const frac = div / vals.length
-      if (frac > bestFrac) { bestFrac = frac; bestQ = q }
-    }
-    // In a truly single-encoded random table, divisibility by any specific q≥50
-    // is rare; >60% shared divisor is a strong re-save signal.
-    if (bestFrac > 0.6) results.push({ quality: bestQ, share: +(bestFrac * 100).toFixed(0) })
-  }
-  return results
+// The tables from the JPEG standard, in the zigzag order they have in a file.
+const STANDARD = [
+  [16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40, 26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58, 51, 61, 60, 57, 51, 56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55, 56, 80, 109, 81, 87, 95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100, 120, 92, 101, 103, 99],
+  [17, 18, 18, 24, 21, 24, 47, 26, 26, 47, 99, 66, 56, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99],
+]
+const scaled = (table, quality) => {
+  const scale = quality < 50 ? Math.floor(5000 / quality) : 200 - quality * 2
+  return table.map(v => clamp(Math.floor((v * scale + 50) / 100), 1, 255))
 }
 
-// ─── 8×8 block-boundary periodicity (fine-grained, FFT-based) ────────────────
-/** Periodicity score: ratio of spectral energy near the k=S/8 harmonic rows/
- *  columns vs neighborhood. Blocking artifacts (single or double compression,
- *  or spliced regions) light up here. Also returns a coarse per-block energy
- *  map usable for localization. */
-export function jpegBlockPeriodicity(gray, S) {
-  const f = fftFor(S)
-  const data = new Float64Array(2 * S), out = new Float64Array(2 * S)
-  const ReT = new Float64Array(S * S), ImT = new Float64Array(S * S)
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) { data[2 * x] = gray[y * S + x]; data[2 * x + 1] = 0 }
-    f.transform(out, data)
-    for (let k = 0; k < S; k++) { ReT[y * S + k] = out[2 * k]; ImT[y * S + k] = out[2 * k + 1] }
+/** { quality } for the standard tables, { custom: true } for others, null when there are none. */
+export function describeJpegTables(tables) {
+  const first = tables[0]?.table
+  if (!first || first.length !== 64) return null
+  for (let quality = 100; quality >= 1; quality--) {
+    if (scaled(STANDARD[0], quality).every((v, i) => v === first[i])) return { quality }
   }
-  const mag = new Float64Array(S * S)
-  for (let x = 0; x < S; x++) {
-    for (let y = 0; y < S; y++) { data[2 * y] = ReT[y * S + x]; data[2 * y + 1] = ImT[y * S + x] }
-    f.transform(out, data)
-    for (let k = 0; k < S; k++) {
-      const ky = k <= S / 2 ? k : S - k
-      mag[x * S + ky] = Math.hypot(out[2 * k], out[2 * k + 1])
-    }
-  }
-  const h = Math.round(S / 8) // harmonic index for 8px period
-  let peak = 0, ref = 0
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const nearH = (Math.abs(x - h) <= 1) ^ (Math.abs(y - h) <= 1) // one axis on harmonic
-    if (nearH) peak += mag[y * S + x]
-    else if ((Math.abs(x - h) >= 3 && Math.abs(x - h) <= 6) || (Math.abs(y - h) >= 3 && Math.abs(y - h) <= 6)) ref += mag[y * S + x]
-  }
-  const ratio = ref > 0 ? (peak / Math.max(1, countNear(mag, S, h))) / (ref / Math.max(1, countRef(mag, S, h))) : 1
-  // Per-block boundary gradient map (localization)
-  const B = Math.floor(S / 8)
-  const blockE = new Float64Array(B * B)
-  for (let by = 0; by < B; by++) for (let bx = 0; bx < B; bx++) {
-    let e = 0, c = 0
-    for (let y = by * 8; y < (by + 1) * 8; y++) {
-      const x = bx * 8
-      if (x > 0) { e += Math.abs(gray[y * S + x] - gray[y * S + x - 1]); c++ }
-    }
-    blockE[by * B + bx] = c ? e / c : 0
-  }
-  return { ratio: ratio || 1, blockEnergy: Array.from(blockE), B }
+  return { custom: true }
 }
 
-function countNear(mag, S, h) {
-  let n = 0
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    if ((Math.abs(x - h) <= 1) ^ (Math.abs(y - h) <= 1)) n++
-  }
-  return n
-}
-function countRef(mag, S, h) {
-  let n = 0
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    if ((Math.abs(x - h) >= 3 && Math.abs(x - h) <= 6) || (Math.abs(y - h) >= 3 && Math.abs(y - h) <= 6)) n++
-  }
-  return n
-}
-
-// ─── Combined signal builder ─────────────────────────────────────────────────
-/**
- * @param {Float32Array} gray  luminance in [0,1], size S×S (S power of two ≥128)
- * @param {Buffer} buf         original file bytes (for DQT parsing)
- * @returns {{ score:number, signals:Array, maps:{prnuGrid:number[], prnuR:number, blockEnergy:number[], blockB:number, blockRatio:number, prnuCv:number} }}
- */
-export function analyzeNoiseAndCompression(gray, S, buf) {
+/** Grain in the middle of the picture, at its own resolution. Below zero speaks for a camera, above zero against it. */
+export function analyzeNoise(gray, S) {
   const signals = []
-  let score = 0 // negative → real-photo evidence, positive → synthetic evidence
-
-  // 1. PRNU presence + strength
+  let score = 0
   const { resid, rms } = prnuResidualMap(gray, S)
-  const normRms = rms * 255 // back to 0-255 scale
-  if (normRms < 0.35) {
-    signals.push(sig(`PRNU/noise floor extremely low (${normRms.toFixed(2)}/255) — no sensor fingerprint`, true))
-    score += 18
-  } else if (normRms < 0.8) {
-    signals.push(sig(`Weak high-frequency residual (${normRms.toFixed(2)}) — denoised or generated surface`, true))
-    score += 8
-  } else if (normRms > 1.2 && normRms < 9) {
-    signals.push(sig(`Sensor-like PRNU residual present (${normRms.toFixed(2)})`, false))
-    score -= 10
-  } else if (normRms >= 9) {
-    signals.push(sig(`Very heavy residual (${normRms.toFixed(1)}) — extreme ISO, grain filter, or re-render`, true))
-    score += 4
+  const strength = rms * 255
+  if (strength < 0.35) {
+    signals.push(sig(`Almost no grain (${strength.toFixed(2)} of 255)`, true)); score += 18
+  } else if (strength > 1.2) {
+    signals.push(sig(`Grain or fine texture throughout (${strength.toFixed(2)} of 255)`, false)); score -= 10
+  } else {
+    signals.push(sig(`Little grain (${strength.toFixed(2)} of 255), as after strong compression or noise reduction`, false))
   }
+  const spread = prnuConsistency(resid, S, 4)
+  return { score: clamp(score, -40, 45), signals, confidence: Math.abs(score) >= 10 ? 'medium' : 'low', grain: +strength.toFixed(3), spread: +spread.cv.toFixed(3) }
+}
 
-  // 2. PRNU spatial consistency (inpainting/splice localization)
-  const cons = prnuConsistency(resid, S, 4)
-  if (cons.mean > 0.0005) {
-    if (cons.cv > 0.75) {
-      signals.push(sig(`Noise fingerprint inconsistent across regions (CV ${cons.cv.toFixed(2)}) — possible inpaint/splice`, true))
-      score += 14
-    } else if (cons.cv < 0.3) {
-      signals.push(sig(`Noise fingerprint uniform across all regions (CV ${cons.cv.toFixed(2)})`, false))
-      score -= 6
-    }
+/** Per region of the whole picture: how much grain it has, and how hard its 8 px block edges are. For the heatmap. */
+export function regionMaps(gray, S) {
+  const { resid } = prnuResidualMap(gray, S)
+  const { grid, R } = prnuConsistency(resid, S, 8)
+  const B = S / 8
+  const blockEnergy = []
+  for (let by = 0; by < B; by++) for (let bx = 0; bx < B; bx++) {
+    let sum = 0
+    for (let y = by * 8; y < (by + 1) * 8; y++) if (bx > 0) sum += Math.abs(gray[y * S + bx * 8] - gray[y * S + bx * 8 - 1])
+    blockEnergy.push(sum / 8)
   }
-
-  // 3. Double JPEG compression via quantization tables
-  const tables = parseDqtSegments(buf)
-  const dbl = detectDoubleCompression(tables)
-  if (dbl.length) {
-    const d = dbl[0]
-    signals.push(sig(`JPEG double-compression detected (re-saved ≈ quality ${d.quality}, ${d.share}% shared divisor)`, false))
-    score -= 12
-  } else if (tables.length) {
-    const flat = tables.every(t => t.table.every(v => v === t.table[0]))
-    if (flat) {
-      signals.push(sig('Flat quantization table — PIL/ffmpeg-style single encode', true))
-      score += 8
-    }
-  }
-
-  // 4. 8×8 block periodicity
-  const bp = jpegBlockPeriodicity(gray, S)
-  if (bp.ratio > 1.9) {
-    signals.push(sig(`Strong 8×8 blocking periodicity (×${bp.ratio.toFixed(2)}) — compression chain typical of cameras/editors`, false))
-    score -= 8
-  } else if (bp.ratio < 0.75) {
-    signals.push(sig(`Absent 8×8 blocking periodicity (×${bp.ratio.toFixed(2)}) — smooth generator output`, true))
-    score += 10
-  }
-
-  return {
-    score: clamp(score, -40, 45),
-    signals,
-    confidence: Math.abs(score) >= 20 ? 'high' : Math.abs(score) >= 10 ? 'medium' : 'low',
-    maps: {
-      prnuGrid: cons.grid, prnuR: cons.R, prnuCv: +cons.cv.toFixed(3), prnuRms: +normRms.toFixed(3),
-      blockEnergy: bp.blockEnergy, blockB: bp.B, blockRatio: +bp.ratio.toFixed(3),
-    },
-  }
+  return { prnuGrid: grid, prnuR: R, blockEnergy, blockB: B }
 }

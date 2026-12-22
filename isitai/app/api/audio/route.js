@@ -16,7 +16,7 @@ export async function POST(request) {
     const fd = await request.formData()
     const file = fd.get('audio')
     if (!file || typeof file === 'string') return Response.json({ error: 'No audio provided' }, { status: 400 })
-    if (!(file.type || '').startsWith('audio/')) return Response.json({ error: 'File is not audio' }, { status: 415 })
+    if (!/^(audio|video)\/|^application\/(ogg|octet-stream)$|^$/.test(file.type || '')) return Response.json({ error: 'File is not audio' }, { status: 415 })
     if (file.size > MAX_AUDIO_BYTES) return Response.json({ error: `Audio too large (limit ${MAX_AUDIO_BYTES / 1024 / 1024} MB)` }, { status: 413 })
     const buffer = Buffer.from(await file.arrayBuffer())
     const result = await analyzeAudioPassage(buffer, file.type)
@@ -33,6 +33,6 @@ export async function POST(request) {
     }
     return Response.json({ ...result, rateRemaining: rl.remaining })
   } catch (e) {
-    return Response.json({ error: String(e?.message || e).slice(0, 200) }, { status: 500 })
+    return Response.json({ error: String(e?.message || e).slice(0, 200) }, { status: e?.status || 500 })
   }
 }

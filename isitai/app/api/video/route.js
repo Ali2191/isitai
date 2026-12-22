@@ -6,9 +6,8 @@ export const runtime = 'nodejs'
 export const maxDuration = 60
 
 // ─── POST /api/video — video/GIF keyframe analysis ──────────────────────────
-// Accepts multipart `video` file OR JSON { url }. Samples up to 16 keyframes
-// (ffmpeg when available, animated-GIF decoder otherwise) and aggregates
-// per-frame forensics + temporal signals into one verdict.
+// Accepts multipart `video` file OR JSON { url }. Takes 12 frames over the length of
+// the clip, checks each one and how they change, and gives one verdict.
 export async function POST(request) {
   try {
     const ip = getClientIp(request)
@@ -28,9 +27,8 @@ export async function POST(request) {
     } else if (contentType.includes('application/json')) {
       const body = await request.json().catch(() => ({}))
       if (!body.url || typeof body.url !== 'string') return Response.json({ error: 'Provide a "url" or upload a video file' }, { status: 400 })
-      try { new URL(body.url) } catch { return Response.json({ error: 'Invalid URL' }, { status: 400 }) }
-      const fetched = await fetchImageFromUrl(body.url, { maxBytes: MAX_VIDEO_BYTES, timeoutMs: 20_000 })
-      if ('error' in fetched) return Response.json(fetched.body, { status: fetched.status })
+      const fetched = await fetchImageFromUrl(body.url, { maxBytes: MAX_VIDEO_BYTES, timeoutMs: 20_000, kinds: ['video', 'image'] })
+      if (fetched.error) return Response.json({ error: fetched.error }, { status: fetched.status })
       buffer = fetched.buffer
       mimeType = fetched.mimeType
     } else {
@@ -40,7 +38,7 @@ export async function POST(request) {
     const result = await analyzeVideoBuffer(buffer, mimeType)
     return Response.json({ ...result, rateRemaining: rl.remaining })
   } catch (e) {
-    return Response.json({ error: String(e?.message || e).slice(0, 200) }, { status: 500 })
+    return Response.json({ error: String(e?.message || e).slice(0, 200) }, { status: e?.status || 500 })
   }
 }
 
@@ -49,7 +47,7 @@ export async function GET() {
   return Response.json({
     name: 'IsItAI Video Detection API',
     usage: { endpoint: 'POST /api/video', upload: 'multipart/form-data field "video"', urlMode: 'JSON { "url": "https://…/clip.mp4" }' },
-    pipeline: '8–16 keyframe sampling (ffmpeg or GIF decoder) → per-frame noise/temporal forensics → aggregate score + per-frame table',
+    pipeline: '12 frames over the length of the clip, checked one by one and against each other; three go to the AI models',
     limits: { anonymous: '4/min per IP', maxBytes: MAX_VIDEO_BYTES, hostedGatewayNote: 'Some serverless gateways reject multipart requests above 4 MB before this route runs.' },
     privacy: 'Videos are analyzed transiently and never stored.',
   })

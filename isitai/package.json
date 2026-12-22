@@ -1,26 +1,36 @@
 {
   "name": "isitai",
-  "version": "0.1.0",
+  "version": "1.3.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint --max-warnings 0 .",
+    "test": "node --no-warnings --test tests/lib.test.mjs",
+    "test:api": "node --no-warnings --test tests/api.test.mjs",
+    "test:browser": "node --no-warnings --test tests/browser.test.mjs",
+    "benchmark": "node --no-warnings scripts/benchmark.mjs",
+    "calibrate": "node --no-warnings scripts/calibrate.mjs",
+    "check-models": "node --no-warnings scripts/check-models.mjs"
   },
   "dependencies": {
     "exifr": "^7.1.3",
-    "face-api.js": "^0.22.2",
+    "ffmpeg-static": "^5.3.0",
     "fft.js": "^4.0.4",
     "gifwrap": "^0.10.1",
-    "next": "16.1.6",
-    "react": "19.2.3",
-    "react-dom": "19.2.3",
-    "sharp": "^0.34.5"
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "babel-plugin-react-compiler": "1.0.0",
     "eslint": "^9",
-    "eslint-config-next": "16.1.6"
+    "eslint-config-next": "^16.5.3",
+    "playwright-core": "^1.66.1"
+  },
+  "engines": {
+    "node": ">=20.9"
   }
 }

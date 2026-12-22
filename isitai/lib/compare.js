@@ -1,5 +1,5 @@
 import sharp from 'sharp'
-import * as exifr from 'exifr'
+import exifr from 'exifr'
 import { hashImage } from './cache.js'
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))

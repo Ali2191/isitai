@@ -55,7 +55,7 @@ export default function ProvenanceClient() {
           <div>
             <div style={{ fontSize: '1.6rem', marginBottom: 6 }}>⬆</div>
             <div style={{ fontWeight: 600, color: ink, fontSize: '0.95rem' }}>Drop an image, or click to choose</div>
-            <div style={{ color: inkFaint, fontSize: '0.78rem', marginTop: 4 }}>JPEG · PNG · WebP · TIFF — parsed locally, never stored</div>
+            <div style={{ color: inkFaint, fontSize: '0.78rem', marginTop: 4 }}>JPEG · PNG · WebP · TIFF — read on the server, never stored</div>
           </div>
         )}
       </label>
@@ -79,9 +79,10 @@ export default function ProvenanceClient() {
               <>
                 <p style={{ color: inkSoft, fontSize: '0.9rem', lineHeight: 1.7, margin: '0 0 10px' }}>{res.c2pa.note}</p>
                 {res.c2pa.generator && <p style={{ fontSize: '0.9rem', margin: '4px 0' }}><b>Generator:</b> {res.c2pa.generator}</p>}
+                {res.c2pa.verifyUrl && <p style={{ fontSize: '0.9rem', margin: '4px 0' }}><a href={res.c2pa.verifyUrl} rel="noopener" target="_blank" style={{ color: ink }}>Check the signature</a></p>}
                 {res.c2pa.title && <p style={{ fontSize: '0.9rem', margin: '4px 0' }}><b>Title:</b> {res.c2pa.title}</p>}
                 {res.c2pa.instanceId && <p style={{ fontSize: '0.9rem', margin: '4px 0', ...mono }}><b>Instance ID:</b> {res.c2pa.instanceId}</p>}
-                {res.c2pa.assertions?.length > 0 && <p style={{ fontSize: '0.9rem', margin: '4px 0' }}><b>Assertions:</b> {res.c2pa.assertions.join(', ')}</p>}
+                {res.c2pa.assertions?.length > 0 && <p style={{ fontSize: '0.9rem', margin: '4px 0' }}><b>Actions:</b> {res.c2pa.assertions.join(', ')}</p>}
               </>
             ) : (
               <p style={{ color: inkSoft, fontSize: '0.9rem', lineHeight: 1.7, margin: 0 }}>This file carries no C2PA manifest. Most photos on social media have been stripped of credentials by platforms — absence does not prove anything about authenticity.</p>

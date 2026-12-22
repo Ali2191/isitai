@@ -10,10 +10,11 @@
 import { mkdir, readFile, writeFile, rename } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join } from 'path'
+import { shared } from './shared.js'
 
 const WINDOW_DAYS = 30
 const MAX_SAMPLES = 20_000
-const DATA_DIR = process.env.DATA_DIR || join(process.cwd(), '.data')
+const DATA_DIR = process.env.DATA_DIR || join(/* turbopackIgnore: true */ process.cwd(), '.data')
 const FB_FILE = join(DATA_DIR, 'feedback.jsonl')
 const CAL_FILE = join(DATA_DIR, 'calibration.json')
 
@@ -27,41 +28,38 @@ export function bucketOf(score) {
   return '85-99'
 }
 
-let mem = null // in-process mirror of the current window
-let writeQueue = Promise.resolve()
-let loaded = false
+const state = shared('feedback', () => ({ samples: [], loading: null, writing: Promise.resolve() }))
 
 async function ensureDir() {
   try { await mkdir(DATA_DIR, { recursive: true }) } catch { /* best-effort */ }
 }
 
-/** Load + prune the rolling window once per process. */
+/** Reads the samples of the last 30 days, once. */
 async function load() {
-  if (loaded) return mem
-  loaded = true
-  mem = []
-  if (!existsSync(FB_FILE)) return mem
-  try {
-    const raw = await readFile(FB_FILE, 'utf8')
-    const cutoff = Date.now() - WINDOW_DAYS * 86_400_000
-    for (const line of raw.split('\n')) {
-      if (!line.trim()) continue
-      try {
-        const e = JSON.parse(line)
-        if (e.at >= cutoff && typeof e.score === 'number') mem.push(e)
-      } catch { /* skip malformed line */ }
-    }
-    if (mem.length > MAX_SAMPLES) mem = mem.slice(-MAX_SAMPLES)
-  } catch { /* corrupted file → start fresh */ }
-  return mem
+  await (state.loading ||= (async () => {
+    if (!existsSync(FB_FILE)) return
+    try {
+      const cutoff = Date.now() - WINDOW_DAYS * 86_400_000
+      for (const line of (await readFile(FB_FILE, 'utf8')).split('\n')) {
+        try {
+          const e = JSON.parse(line)
+          if (e.at >= cutoff && typeof e.score === 'number') state.samples.push(e)
+        } catch { /* an empty or damaged line */ }
+      }
+    } catch { /* unreadable file: start again */ }
+  })())
+  return state.samples
 }
+
+/** The samples of the last 30 days, for the weekly job. */
+export async function getSamples() { return [...await load()] }
 
 /** Append one anonymized feedback sample (fire-and-forget safe). */
 export async function recordFeedback(entry) {
   const m = await load()
   m.push(entry)
   if (m.length > MAX_SAMPLES) m.splice(0, m.length - MAX_SAMPLES)
-  writeQueue = writeQueue.then(async () => {
+  state.writing = state.writing.then(async () => {
     await ensureDir()
     try {
       const lines = m.map(e => JSON.stringify(e)).join('\n') + '\n'
@@ -70,7 +68,7 @@ export async function recordFeedback(entry) {
       await rename(tmp, FB_FILE) // atomic swap
     } catch { /* storage unavailable → memory-only */ }
   })
-  return writeQueue
+  return state.writing
 }
 
 /** Aggregate stats over the rolling window (used by /api/stats + status page). */

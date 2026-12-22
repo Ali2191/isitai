@@ -28,27 +28,20 @@ export async function decodeGifFrames(buffer, targetSize = 192) {
   const scale = Math.min(1, targetSize / Math.max(W, H))
   const cw = Math.max(8, Math.round(W * scale)), chh = Math.max(8, Math.round(H * scale))
 
-  const canvas = new Uint8ClampedArray(cw * chh * 4) // RGBA working canvas
+  const canvas = new Uint8ClampedArray(cw * chh * 4) // RGBA
+  const wanted = new Set(idxs)
   const frames = []
-  for (let k = 0; k < idxs.length; k++) {
-    const want = idxs[k]
-    // frames must be composited in order from the last known clean state;
-    // simplest robust approach: re-composite from scratch up to `want`
-    fillTransparent(canvas, cw, chh)
-    let local = null
-    for (let fi = 0; fi <= want; fi++) {
-      const f = gif.frames[fi]
-      if (f.disposalMethod === 2 && local) clearRect(canvas, cw, chh, local)
-      local = drawFrameOnto(canvas, f, W, H, scale, cw, chh)
-      if (f.disposalMethod === 3 && local) restore(canvas, local.snapshot)
-      else if (f.disposalMethod === 3) local = null
-    }
-    frames.push({ index: want, rgba: canvas.slice(0), width: cw, height: chh })
+  for (let fi = 0; fi < n; fi++) {
+    const frame = gif.frames[fi]
+    const before = frame.disposalMethod === 3 ? canvas.slice() : null
+    const area = drawFrameOnto(canvas, frame, W, H, scale, cw, chh)
+    if (wanted.has(fi)) frames.push({ index: fi, rgba: canvas.slice(), width: cw, height: chh })
+    // Each frame says what happens to it before the next one: keep it, clear its area, or go back.
+    if (frame.disposalMethod === 2 && area) clearRect(canvas, cw, chh, area)
+    else if (before) canvas.set(before)
   }
   return { frames, totalFrames: n, sampled: idxs, width: W, height: H }
 }
-
-function fillTransparent(a, w, h) { a.fill(0) }
 
 function rectOf(frame, W, H, scale, cw, chh) {
   const x0 = clamp(Math.round((frame.xOffset || 0) * scale), 0, cw - 1)
@@ -69,7 +62,6 @@ function drawFrameOnto(canvas, frame, W, H, scale, cw, chh) {
   const bi = frame.bitmap // gifwrap decodes palette → raw RGBA buffer
   if (!bi || !bi.data) return null
   const r = rectOf(frame, W, H, scale, cw, chh)
-  const snapshot = canvas.slice((r.y0 * cw) * 4, (r.y1 * cw) * 4)
   for (let y = r.y0; y < r.y1; y++) {
     const sy = Math.floor(y / scale) - (frame.yOffset || 0)
     if (sy < 0 || sy >= bi.height) continue
@@ -83,10 +75,8 @@ function drawFrameOnto(canvas, frame, W, H, scale, cw, chh) {
       canvas[di + 2] = bi.data[si + 2]; canvas[di + 3] = 255
     }
   }
-  return { ...r, snapshot }
+  return r
 }
-
-function restore(canvas, snapshot) { /* disposal-3 bookkeeping kept simple */ void snapshot }
 
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
 
@@ -154,6 +144,7 @@ export async function analyzeAnimatedGif(buffer) {
     confidence: frames.length >= 6 ? 'medium' : 'low',
     animated: true,
     framesSampled: frames.length,
+    width: decoded.width, height: decoded.height,
     totalFrames,
     perFrame: perFrame.map(p => ({ score: Math.round(p.score), noise: +p.noise.toFixed(4) })),
     temporal: {

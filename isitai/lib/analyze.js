@@ -7,12 +7,14 @@
 // + Replicate + fal.ai with circuit breakers, fused by weighted rank-average)
 // → Platt calibration + abstain tier learned from real user feedback.
 
+import { inflateSync } from 'node:zlib'
 import sharp from 'sharp'
-import * as exifr from 'exifr'
-import FFT from 'fft.js'
+import exifr from 'exifr'
+import { radialProfile, decayExponent } from './spectrum.js'
+import { MAX_BYTES } from './fetchImage.js'
 import { hashImage, cacheGet, cacheSet } from './cache.js'
 import { explainSignal } from './signals.js'
-import { analyzeNoiseAndCompression } from './prnu.js'
+import { analyzeNoise, regionMaps, parseDqtSegments, describeJpegTables } from './prnu.js'
 import { analyzeAnatomy } from './anatomy.js'
 import { buildSaliencyMap } from './saliency.js'
 import { analyzeAnimatedGif } from './gifDetect.js'
@@ -22,28 +24,6 @@ import { sha256, recordVerdict, getVerdictHistory } from './registry.js'
 import { getActiveCalibration, applyCorrection } from './calibration.js'
 import { callProvider, activeProviders } from './providers.js'
 import { combineModelScores, calibrateScore, shouldAbstain, ABSTAIN_VERDICT } from './fusion.js'
-
-// fft.js uses an INTERLEAVED complex layout: data = [re0, im0, re1, im1, ...]
-// and transform(out, data) with out also interleaved. Helper wraps that.
-const _fftCache = new Map()
-function fftFor(size) {
-  if (!_fftCache.has(size)) _fftCache.set(size, new FFT(size))
-  return _fftCache.get(size)
-}
-/** Forward DFT of a real signal (length must be a power of two). Returns magnitude spectrum length size/2. */
-function realFftMagnitudes(signal) {
-  const N = signal.length
-  const f = fftFor(N)
-  const data = new Float64Array(2 * N)
-  for (let i = 0; i < N; i++) { data[2 * i] = signal[i]; data[2 * i + 1] = 0 }
-  const out = new Float64Array(2 * N)
-  f.transform(out, data)
-  const m = new Float64Array(N / 2)
-  for (let k = 0; k < N / 2; k++) m[k] = Math.hypot(out[2 * k], out[2 * k + 1])
-  return m
-}
-
-const MAX_BYTES = 10 * 1024 * 1024 // 10 MB upload cap
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 export function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
@@ -133,7 +113,7 @@ function analyzeJpegStructure(buf) {
   try {
     if (!(buf[0] === 0xff && buf[1] === 0xd8)) return { score: 0, signals, confidence: 'none' }
     let off = 2
-    let sosFound = false, progressive = false, baseline = false
+    let sosFound = false
     const tables = {}
     let hasExifApp1 = false, hasXmpApp1 = false, hasIcc = false, hasC2pa = false, hasPhotoshop = false
     while (off + 4 <= buf.length && !sosFound) {
@@ -144,10 +124,6 @@ function analyzeJpegStructure(buf) {
       const seg = buf.subarray(off + 4, off + 2 + len)
       const str = seg.subarray(0, Math.min(seg.length, 40)).toString('latin1')
       if (marker === 0xda) sosFound = true
-      else if (marker === 0xc2) progressive = true
-      else if (marker === 0xc0) baseline = true
-      else if (marker === 0xdb) tables.q = (tables.q || 0) + 1
-      else if (marker === 0xc4) tables.dh = (tables.dh || 0) + 1
       else if (marker === 0xdd) tables.dri = true
       else if (marker === 0xe1) {
         if (str.startsWith('Exif')) hasExifApp1 = true
@@ -163,34 +139,70 @@ function analyzeJpegStructure(buf) {
     }
 
     if (hasIcc) { signals.push(sig('ICC color profile embedded — editors/cameras write these', false)); s -= 6 }
-    if (progressive) { signals.push(sig('Progressive JPEG encoding — web tools more than cameras', true)); s += 4 }
-    else if (baseline) { signals.push(sig('Standard baseline JPEG layout', false)) }
     if (hasExifApp1) { signals.push(sig('APP1 EXIF segment present', false)); s -= 3 }
     if (hasXmpApp1) { signals.push(sig('XMP packet present — inspect tags for generator identity', false)); s -= 2 }
     if (hasPhotoshop) { signals.push(sig('Adobe Photoshop resource block present', false)); s -= 4 }
     if (hasC2pa) { signals.push(sig('C2PA manifest store located in the file', false)); s -= 5 }
-    if (tables.dri) { signals.push(sig('Restart-interval marker used — characteristic of camera encoders', false)); s -= 5 }
-    // Canon EOS bodies ship exactly 4 quantization + 4 Huffman tables
-    if (tables.q === 4 && tables.dh === 4) { signals.push(sig('4 quantization + 4 Huffman tables — classic camera encoder layout', false)); s -= 4 }
-    else if (tables.q === 1 && tables.dh === 2) { signals.push(sig('Single quantization table — PIL/ffmpeg-style re-encode', true)); s += 6 }
+    if (tables.dri) { signals.push(sig('Restart markers, which cameras often write', false)); s -= 5 }
+    const saved = describeJpegTables(parseDqtSegments(buf))
+    if (saved?.custom) { signals.push(sig('Its own quantization tables, as cameras and Photoshop write', false)); s -= 8 }
+    else if (saved) signals.push(sig(`Saved by a standard JPEG library at quality ${saved.quality}, as apps, websites and AI tools do`, false))
   } catch { /* structure analysis is best-effort */ }
   return { score: clamp(s, -20, 25), signals, confidence: signals.length ? 'medium' : 'none' }
 }
 
 // ─── 3. Metadata: EXIF + XMP + IPTC + C2PA + SynthID ─────────────────────────
-const AI_TOOL_PATTERNS = [
-  'stable diffusion', 'midjourney', 'dall-e', 'dalle', 'firefly', 'gemini', 'openai',
-  'runway', 'imagen', 'nightcafe', 'leonardo', 'invokeai', 'automatic1111', 'comfyui',
-  'novelai', 'adobe firefly', 'flux.1', 'flux-1', 'black forest labs', 'ideogram',
-  'playground ai', 'craiyon', 'partly', 'photoroom ai', 'recraft', 'seedream',
-  'grok imagine', 'sora', 'veo', 'wan ', 'hunyuan', 'stablediffusionweb',
-  'easy peasy ai', 'pixAI', 'pika labs', 'luma dream machine', 'haiper',
+const AI_TOOLS = [
+  ['Stable Diffusion', /stable[ -]?diffusion|sd-?webui|automatic1111|invokeai|comfyui|novelai|fooocus/i],
+  ['Midjourney', /midjourney/i], ['DALL·E', /dall[·-]?e\b/i], ['OpenAI', /openai|gpt-?image|\bsora\b|chatgpt/i],
+  ['Adobe Firefly', /adobe[ _]firefly|\bfirefly\b/i], ['Google AI', /\bgemini\b|\bimagen\b|made with google ai|google generative ai|\bveo\b/i],
+  ['FLUX', /flux\.?[12]|flux-(dev|pro|schnell)|black forest labs/i], ['Leonardo', /leonardo\.?ai/i], ['Ideogram', /ideogram/i],
+  ['Runway', /runwayml|runway gen/i], ['Grok', /grok[ -]?imagine|aurora[ -]?xai/i], ['Recraft', /recraft/i], ['Seedream', /seedream|seededit/i],
+  ['NightCafe', /nightcafe/i], ['Playground', /playground ?ai/i], ['Craiyon', /craiyon/i], ['Pika', /pika ?labs/i], ['Luma', /luma ?(dream|ai)/i],
+  ['Hunyuan', /hunyuan/i], ['Qwen', /qwen-?image/i],
 ]
 
-function scanTextForAiTools(text) {
+export function scanTextForAiTools(text) {
   if (!text) return null
-  const t = String(text).toLowerCase()
-  return AI_TOOL_PATTERNS.find(p => t.includes(p)) || null
+  return AI_TOOLS.find(([, pattern]) => pattern.test(text))?.[0] || null
+}
+
+/** The text that generators write into a PNG: the prompt and its settings. */
+export function readPngText(buffer) {
+  const texts = {}
+  if (buffer.length < 24 || buffer.readUInt32BE(0) !== 0x89504e47) return texts
+  for (let at = 8; at + 12 <= buffer.length;) {
+    const length = buffer.readUInt32BE(at), type = buffer.toString('latin1', at + 4, at + 8)
+    if (at + 12 + length > buffer.length || type === 'IEND') break
+    if (type === 'tEXt' || type === 'iTXt' || type === 'zTXt') {
+      const body = buffer.subarray(at + 8, at + 8 + length)
+      const end = body.indexOf(0)
+      const name = body.toString('latin1', 0, Math.max(end, 0))
+      let value = body.subarray(end + 1)
+      try {
+        if (type === 'zTXt') value = inflateSync(value.subarray(1), { maxOutputLength: 1_000_000 })
+        if (type === 'iTXt') {
+          const packed = value[0] === 1
+          value = value.subarray(2)
+          value = value.subarray(value.indexOf(0) + 1)
+          value = value.subarray(value.indexOf(0) + 1)
+          if (packed) value = inflateSync(value, { maxOutputLength: 1_000_000 })
+        }
+        if (name) texts[name] = value.toString('utf8').slice(0, 20_000)
+      } catch { /* a damaged chunk says nothing */ }
+    }
+    at += 12 + length
+  }
+  return texts
+}
+
+/** The generator that wrote its settings into a PNG, if there is one. */
+export function generatorFromPng(texts) {
+  if (/\bSteps: \d+.*\bSampler: /s.test(texts.parameters || '')) return 'Stable Diffusion'
+  if (texts.workflow || (texts.prompt && /"class_type"/.test(texts.prompt))) return 'ComfyUI'
+  if (texts['invokeai_metadata'] || texts['sd-metadata'] || texts.Dream) return 'InvokeAI'
+  if (/NovelAI/i.test(texts.Software || texts.Title || '')) return 'NovelAI'
+  return scanTextForAiTools(['Software', 'Source', 'Author', 'Comment', 'Description', 'Title', 'Creator'].map(name => texts[name]).filter(Boolean).join('\n'))
 }
 
 async function analyzeMetadata(buffer, format) {
@@ -211,8 +223,8 @@ async function analyzeMetadata(buffer, format) {
   } catch { exif = null }
 
   if (!exif || Object.keys(exif).length === 0) {
-    signals.push(sig('No EXIF data', true)); signals.push(sig('Real photos always have metadata', true))
-    rawScore += 55; eq += 0
+    signals.push(sig('No EXIF data', true))
+    rawScore += 50
   } else {
     const swAll = [exif.Software, exif.software, exif.CreatorTool, exif.ProcessorSoftware,
       exif.ImageEditor, exif.DigitalCamera, exif.Writer].filter(Boolean).join(' · ')
@@ -251,7 +263,7 @@ async function analyzeMetadata(buffer, format) {
     if (exif.ExposureTime || exif.ShutterSpeedValue) { signals.push(sig(`Exposure ${exif.ExposureTime ?? exif.ShutterSpeedValue}s`, false)); eq += 8 }
     if (exif.FNumber || exif.ApertureValue) { signals.push(sig(`Aperture f/${exif.FNumber ?? exif.ApertureValue}`, false)); eq += 8 }
     if (exif.ISO) { signals.push(sig(`ISO ${exif.ISO}`, false)); eq += 8 }
-    if (exif.Orientation) { signals.push(sig(`${(exif.Orientation * 90) % 360}° · orientation tag`, false)); eq += 4 }
+    if (exif.Orientation) { signals.push(sig('Orientation tag', false)); eq += 4 }
     if (exif.ColorSpace) { signals.push(sig(`Color space tag (${typeof exif.ColorSpace === 'number' ? (exif.ColorSpace === 1 ? 'sRGB' : exif.ColorSpace === 2 ? 'AdobeRGB' : 'uncalibrated') : exif.ColorSpace})`, false)); eq += 4 }
     if (exif.MakerNote) { signals.push(sig('MakerNote present — only camera firmware writes these', false)); rawScore = Math.max(0, rawScore - 10); eq += 15 }
     if (exif.UniqueCameraModel || exif.SerialNumber) { signals.push(sig('Unique Camera ID embedded', false)); eq += 10 }
@@ -261,21 +273,26 @@ async function analyzeMetadata(buffer, format) {
   const latin = buffer.toString('latin1')
   const lower = latin.toLowerCase()
 
-  // GPT-4o image DocumentID namespace
-  if (lower.includes('xmpgptimage') || lower.includes('gpt image') || lower.includes('gpt-image')) {
-    signals.push(sig('XMP DocumentID/GPT Image tag', true)); rawScore += 80; eq += 40; foundAITool = foundAITool || 'OpenAI GPT Image'
+  // Settings that generators write into a PNG
+  const fromPng = generatorFromPng(readPngText(buffer))
+  if (fromPng && !foundAITool) {
+    signals.push(sig(`AI tool: ${fromPng} (settings saved in the file)`, true)); rawScore += 95; eq += 60; foundAITool = fromPng
   }
 
-  // IPTC DigitalSource "artificial intelligent" per C2PA guidance
-  if (lower.includes('artificial intelligent') || lower.includes('trainedalgorithmicmodel')) {
-    signals.push(sig('IPTC DigitalSource set to "artificial intelligent"', true)); rawScore += 85; eq += 45; foundAITool = foundAITool || 'IPTC AI tag'
+  // The IPTC term for "made by a trained model", which OpenAI, Adobe, Google and others write
+  const composite = lower.includes('compositewithtrainedalgorithmicmedia')
+  if (lower.replaceAll('compositewithtrainedalgorithmicmedia', '').includes('trainedalgorithmicmedia')) {
+    signals.push(sig('Labelled as made by AI (IPTC digital source type)', true)); rawScore += 90; eq += 50; foundAITool = foundAITool || 'an AI model'
+  } else if (composite) {
+    signals.push(sig('Labelled as edited with AI (IPTC digital source type)', true)); rawScore += 50; eq += 30
   }
 
-  // Generic XMP scan for generator names
   const xmpIdx = lower.indexOf('<x:xmpmeta')
   if (xmpIdx !== -1) {
-    const xmpChunk = latin.slice(xmpIdx, xmpIdx + 6000)
-    const toolHit = scanTextForAiTools(xmpChunk)
+    const xmpEnd = lower.indexOf('</x:xmpmeta>', xmpIdx)
+    const xmpChunk = latin.slice(xmpIdx, Math.min(xmpEnd === -1 ? Infinity : xmpEnd, xmpIdx + 60_000))
+    const written = [...xmpChunk.matchAll(/(?:CreatorTool|softwareAgent|Credit|creator|Software)[^>"]*(?:="([^"]*)"|>([^<]*)<)/gi)].map(m => m[1] || m[2]).join('\n')
+    const toolHit = scanTextForAiTools(written)
     if (toolHit && !foundAITool) {
       signals.push(sig(`AI tool: ${toolHit} (XMP)`, true)); rawScore += 90; eq += 50; foundAITool = toolHit
     }
@@ -283,7 +300,6 @@ async function analyzeMetadata(buffer, format) {
       signals.push(sig('Camera Raw settings block', false)); rawScore = Math.max(0, rawScore - 10); eq += 20
     }
     if (/photoshop/i.test(xmpChunk) && !foundAITool) { signals.push(sig('Edited in Adobe Photoshop (XMP history)', false)); eq += 10 }
-    if (/c2pa/i.test(xmpChunk)) { signals.push(sig('C2PA content credentials present', false)); eq += 20; c2paInfo = { detected: true } }
   }
 
   // C2PA JUMBF box signature
@@ -293,8 +309,8 @@ async function analyzeMetadata(buffer, format) {
   }
 
   // ── Watermark magic strings (documented public markers) ──
-  if (lower.includes('synthid')) { signals.push(sig('SynthID watermark detected', true)); rawScore += 90; eq += 50; synthId = true }
-  if (lower.includes('gligen')) { signals.push(sig('GLIGEN watermark detected', true)); rawScore += 85; eq += 45; gligen = true }
+  if (/synthid/i.test(metadataPart(latin))) { signals.push(sig('Metadata mentions SynthID, the watermark of Google AI', true)); rawScore += 90; eq += 50; synthId = true }
+  if (/gligen/i.test(metadataPart(latin))) { signals.push(sig('Metadata names GLIGEN, an image generator', true)); rawScore += 85; eq += 45; gligen = true }
 
   // ── TIFF thumbnail heuristic: camera-written EXIF almost always embeds one ──
   if (exif) {
@@ -327,266 +343,133 @@ async function analyzeMetadata(buffer, format) {
   }
 }
 
+/** The start and end of a file, where metadata is. Compressed picture data in between is left out. */
+function metadataPart(latin) { return latin.length > 400_000 ? latin.slice(0, 300_000) + latin.slice(-100_000) : latin }
+
 function hasCameraFlag(exif) { return !!(exif && (exif.Make || exif.Model)) }
 
-// ─── 4. Pixel forensics (sharp-decoded RGBA + fft.js) ────────────────────────
-async function decodePixels(buffer, size = 256) {
-  const { data, info } = await sharp(buffer)
-    .resize(size, size, { fit: 'inside', withoutEnlargement: true })
-    .removeAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true })
-  return { data, width: info.width, height: info.height, channels: info.channels }
+// ─── 4. Pixels ───────────────────────────────────────────────────────────────
+const S = 256
+
+/** A 256×256 piece from the middle of the picture. It is not resized, because that would erase the traces we look for. */
+async function decodeMiddle(buffer) {
+  const upright = await sharp(buffer).rotate().flatten({ background: '#fff' }).toColourspace('srgb').raw().toBuffer({ resolveWithObject: true })
+  const { width, height, channels } = upright.info
+  let image = sharp(upright.data, { raw: { width, height, channels } })
+  image = width >= S && height >= S
+    ? image.extract({ left: (width - S) >> 1, top: (height - S) >> 1, width: S, height: S })
+    : image.resize(S, S, { fit: 'cover' })
+  const { data, info } = await image.raw().toBuffer({ resolveWithObject: true })
+  return { data, channels: info.channels, gray: brightness(data, info.channels) }
 }
 
-// Square power-of-two luminance grid for FFT/PRNU/anatomy (S×S exactly).
-async function decodeSquareGray(buffer, S = 256) {
-  const { data, info } = await sharp(buffer)
-    .resize(S, S, { fit: 'fill' }) // square grid; aspect handled by callers
-    .removeAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true })
-  void info
-  return { gray: luminanceGray(data, S, S, info.channels), data, size: S, channels: info.channels }
+/** The whole picture squeezed into 256×256, for the checks that ask where something is. */
+async function decodeWhole(buffer) {
+  const { data, info } = await sharp(buffer).rotate().flatten({ background: '#fff' }).toColourspace('srgb')
+    .resize(S, S, { fit: 'fill' }).raw().toBuffer({ resolveWithObject: true })
+  return { data, channels: info.channels, gray: brightness(data, info.channels) }
 }
 
-function luminanceGray(data, w, h, ch) {
-  const gray = new Float32Array(w * h)
-  for (let i = 0; i < w * h; i++) {
-    gray[i] = (0.299 * data[i * ch] + 0.587 * data[i * ch + 1] + 0.114 * data[i * ch + 2]) / 255
-  }
+function brightness(data, ch) {
+  const gray = new Float32Array(S * S)
+  for (let i = 0; i < S * S; i++) gray[i] = (0.299 * data[i * ch] + 0.587 * data[i * ch + 1] + 0.114 * data[i * ch + 2]) / 255
   return gray
 }
 
-function radialSpectrum(gray, S) {
-  // 2D FFT via rows then columns using fft.js (interleaved complex layout)
-  const f = fftFor(S)
-  const data = new Float64Array(2 * S), out = new Float64Array(2 * S)
-  // Re/Im planes for intermediate results
-  const ReT = new Float64Array(S * S), ImT = new Float64Array(S * S)
-  // rows → frequency domain along x
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) { data[2 * x] = gray[y * S + x]; data[2 * x + 1] = 0 }
-    f.transform(out, data)
-    for (let k = 0; k < S; k++) { ReT[y * S + k] = out[2 * k]; ImT[y * S + k] = out[2 * k + 1] }
-  }
-  // columns → full 2D spectrum magnitudes
-  const mag = new Float64Array(S * S)
-  for (let x = 0; x < S; x++) {
-    for (let y = 0; y < S; y++) { data[2 * y] = ReT[y * S + x]; data[2 * y + 1] = ImT[y * S + x] }
-    f.transform(out, data)
-    for (let k = 0; k < S; k++) {
-      const ky = k <= S / 2 ? k : S - k
-      mag[x * S + ky] = Math.hypot(out[2 * k], out[2 * k + 1])
-    }
-  }
-  // radial average into log-spaced bins
-  const bins = 12
-  const sums = new Float64Array(bins), counts = new Int32Array(bins)
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const fx = x <= S / 2 ? x : S - x, fy = y <= S / 2 ? y : S - y
-    const r = Math.sqrt(fx * fx + fy * fy)
-    if (r === 0) continue
-    const b = Math.min(bins - 1, Math.floor(Math.log2(r) * bins / Math.log2(S)))
-    sums[b] += mag[y * S + x]; counts[b]++
-  }
-  const prof = []
-  for (let b = 0; b < bins; b++) if (counts[b] > 0) prof.push(sums[b] / counts[b])
-  return prof
-}
-
-function fitDecayExponent(prof) {
-  // natural images ~ power law P(f) ∝ f^-β with β≈2; generators drift from that
-  let sx = 0, sy = 0, sxy = 0, sxx = 0, n = 0
-  for (let i = 1; i < prof.length; i++) {
-    const x = Math.log(i + 1), y = Math.log(Math.max(prof[i], 1e-9))
-    sx += x; sy += y; sxy += x * y; sxx += x * x; n++
-  }
-  if (n < 3) return null
-  return -(n * sxy - sx * sy) / (n * sxx - sx * sx)
-}
-
-function gridAutocorrPeak(gray, S) {
-  // mean absolute difference along rows at strides 8 and 16 vs stride 1
-  function madAt(stride) {
-    let sum = 0, cnt = 0
-    for (let y = 0; y < S; y += 2) for (let x = stride; x < S; x += 2) {
-      sum += Math.abs(gray[y * S + x] - gray[y * S + x - stride]); cnt++
-    }
-    return cnt ? sum / cnt : 0
-  }
-  const d1 = madAt(1) || 1e-9
-  return { p8: madAt(8) / d1, p16: madAt(16) / d1 }
-}
-
-function noiseResidual(data, w, h, ch) {
-  // 3x3 median filter residual RMS on luma
-  let sum = 0, cnt = 0
-  const win = new Float32Array(9)
-  for (let y = 1; y < h - 1; y += 2) for (let x = 1; x < w - 1; x += 2) {
+/** What is left after taking away a 3×3 median: grain, and very fine texture. */
+function noiseResidual(gray) {
+  let sum = 0, count = 0
+  const around = new Float32Array(9)
+  for (let y = 1; y < S - 1; y += 2) for (let x = 1; x < S - 1; x += 2) {
     let i = 0
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-      const p = ((y + dy) * w + (x + dx)) * ch
-      win[i++] = (0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]) / 255
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) around[i++] = gray[(y + dy) * S + x + dx]
+    sum += (gray[y * S + x] - medianOf(around)) ** 2; count++
+  }
+  return Math.sqrt(sum / count)
+}
+
+/** Measurements of the middle of a picture. The limits used with them are in scorePixels. */
+export function measurePixels({ data, channels: ch, gray }) {
+  const profile = radialProfile(gray, S)
+  const total = profile.reduce((sum, ring) => sum + ring.strength, 0) || 1e-9
+  const high = profile.slice(-4).reduce((sum, ring) => sum + ring.strength, 0) / total
+
+  const size = 16, n = S / size
+  const variances = [], edges = []
+  for (let by = 0; by < n; by++) for (let bx = 0; bx < n; bx++) {
+    let sum = 0, squares = 0, edge = 0
+    for (let y = by * size; y < (by + 1) * size; y++) for (let x = bx * size; x < (bx + 1) * size; x++) {
+      const v = gray[y * S + x]
+      sum += v; squares += v * v
+      if (x > 0 && y > 0) edge += Math.abs(v - gray[y * S + x - 1]) + Math.abs(v - gray[(y - 1) * S + x])
     }
-    const med = medianOf(win)
-    const c = (y * w + x) * ch
-    const lum = (0.299 * data[c] + 0.587 * data[c + 1] + 0.114 * data[c + 2]) / 255
-    sum += (lum - med) * (lum - med); cnt++
+    variances.push(squares / 256 - (sum / 256) ** 2); edges.push(edge)
   }
-  return cnt ? Math.sqrt(sum / cnt) : 0
-}
+  const edgeMean = edges.reduce((a, b) => a + b, 0) / edges.length
+  const edgeSpread = edgeMean ? Math.sqrt(edges.reduce((a, b) => a + (b - edgeMean) ** 2, 0) / edges.length) / edgeMean : 0
 
-function blockBoundaryEnergy(gray, S) {
-  // avg abs diff across 8px column borders vs within blocks
-  let edge = 0, ec = 0, inner = 0, ic = 0
-  for (let y = 0; y < S; y++) for (let x = 1; x < S; x++) {
-    const d = Math.abs(gray[y * S + x] - gray[y * S + x - 1])
-    if (x % 8 === 0) { edge += d; ec++ } else { inner += d; ic++ }
+  const levels = new Int32Array(256)
+  let saturated = 0, clipped = 0, colourful = 0
+  for (let i = 0; i < S * S; i++) {
+    const r = data[i * ch], g = data[i * ch + 1], b = data[i * ch + 2]
+    const most = Math.max(r, g, b), least = Math.min(r, g, b)
+    levels[g]++
+    if (most > 40 && (most - least) / most > 0.92) saturated++
+    if (least >= 254) clipped++
+    if (most - least > 12) colourful++
   }
-  const e = ec ? edge / ec : 0, i = ic ? inner / ic : 0
-  return i > 0 ? e / i : 1
+  // Empty levels between used ones mean that the brightness was stretched or reduced to few steps.
+  const used = [...levels].map((count, level) => [count, level]).filter(([count]) => count > 0).map(([, level]) => level)
+  const range = used.length ? used.at(-1) - used[0] + 1 : 1
+  return {
+    decay: decayExponent(profile), highShare: high, texture: medianOf(variances), edgeSpread, noise: noiseResidual(gray),
+    saturated: saturated / (S * S), clipped: clipped / (S * S), colourful: colourful / (S * S), emptyLevels: 1 - used.length / range, range,
+  }
 }
 
-function digitRoundBias(data, total) {
-  let mod16 = 0
-  for (let i = 0; i < total; i++) if (data[i] % 16 === 0) mod16++
-  return mod16 / total
-}
-
-async function analyzePixels(buffer) {
+/** Photographs pass all of this. Each limit lies outside what a set of ordinary photos measures. */
+function scorePixels(m) {
   const signals = []
-  let score = 0
-  try {
-    const { data, width: w, height: h, channels: ch } = await decodePixels(buffer, 256)
-    const S = Math.min(w, h)
-    const gray = luminanceGray(data, w, h, ch)
-
-    // FFT band energy ratio (legacy-compatible labels) — real 2D spectrum via fft.js
-    const prof = radialSpectrum(gray, S)
-    const totalE = prof.reduce((a, b) => a + b, 0) || 1e-9
-    const lowE = prof.slice(0, Math.max(1, Math.floor(prof.length / 3))).reduce((a, b) => a + b, 0)
-    const highE = prof.slice(Math.floor(prof.length * 2 / 3)).reduce((a, b) => a + b, 0)
-    const ratio = lowE > 0 ? highE / lowE : 0
-    if (ratio > 0.65) { signals.push(sig('GAN frequency artifacts', true)); score += 40 }
-    else if (ratio > 0.42) { signals.push(sig('Elevated high-frequency energy', true)); score += 20 }
-    else { signals.push(sig('Natural frequency distribution', false)); score -= 8 }
-
-    // Local variance (texture smoothness)
-    let tv = 0; const bs = 16, nb = Math.floor(S / bs)
-    for (let by = 0; by < nb; by++) for (let bx = 0; bx < nb; bx++) {
-      let s = 0, sq = 0, c = 0
-      for (let y = by * bs; y < (by + 1) * bs; y++) for (let x = bx * bs; x < (bx + 1) * bs; x++) {
-        const v = gray[y * S + x]; s += v; sq += v * v; c++
-      }
-      const m = s / c; tv += sq / c - m * m
-    }
-    const av = tv / (nb * nb)
-    if (av < 0.004) { signals.push(sig('Unnaturally smooth texture', true)); score += 28 }
-    else if (av > 0.02) { signals.push(sig('Natural texture variance', false)); score -= 5 }
-
-    // Radial spectral decay exponent
-    const beta = fitDecayExponent(prof)
-    if (beta != null) {
-      if (beta < 0.8 || beta > 3.6) { signals.push(sig(`Frequency decay exponent β=${beta.toFixed(2)} outside photographic range (1–3)`, true)); score += 14 }
-      else { signals.push(sig(`Frequency decay exponent β=${beta.toFixed(2)} — natural 1/f spectrum`, false)); score -= 4 }
-    }
-
-    // Grid periodicity (GAN checkerboard)
-    const ac = gridAutocorrPeak(gray, S)
-    if (ac.p8 > 1.6 || ac.p16 > 1.6) { signals.push(sig(`Grid autocorrelation peak at 8/16px (×${Math.max(ac.p8, ac.p16).toFixed(2)})`, true)); score += 18 }
-    else { signals.push(sig('No periodic upsample-grid artifacts', false)) }
-
-    // Noise residual
-    const nr = noiseResidual(data, w, h, ch)
-    if (nr < 0.006) { signals.push(sig(`Noise residual very low (${nr.toFixed(4)}) — denoised/smoothed surface`, true)); score += 12 }
-    else if (nr > 0.05) { signals.push(sig(`High residual (${nr.toFixed(4)}) — sharpening or heavy grain`, true)); score += 6 }
-    else { signals.push(sig(`Noise residual ${nr.toFixed(4)} — plausible sensor noise`, false)); score -= 3 }
-
-    // Block boundary energy
-    const bb = blockBoundaryEnergy(gray, S)
-    if (bb < 0.55) { signals.push(sig(`Block-boundary energy unusually flat (${bb.toFixed(2)})`, true)); score += 10 }
-    else if (bb > 1.4) { signals.push(sig(`JPEG blocking artifacts present (${bb.toFixed(2)}) — typical of camera+encoder pipeline`, false)); score -= 3 }
-
-    // Round-digit bias
-    const round = digitRoundBias(data, w * h * ch)
-    if (round > 0.115) { signals.push(sig(`Digit-round bias ${(round * 100).toFixed(1)}% (>expected 6.25%)`, true)); score += 10 }
-
-    // Saturation extremes
-    let satHi = 0
-    for (let i = 0; i < w * h; i++) {
-      const r = data[i * ch] / 255, g = data[i * ch + 1] / 255, b = data[i * ch + 2] / 255
-      const mx = Math.max(r, g, b), mn = Math.min(r, g, b)
-      if (mx > 0 && (mx - mn) / mx > 0.92) satHi++
-    }
-    const satFrac = satHi / (w * h)
-    if (satFrac > 0.08) { signals.push(sig(`Saturation extremes ${(satFrac * 100).toFixed(1)}% of pixels`, true)); score += 8 }
-    else if (satFrac < 0.005) { signals.push(sig('Muted palette — unusual for both cameras and generators', false)) }
-
-    // Channel correlation
-    let mr = 0, mg = 0, mb = 0
-    for (let i = 0; i < w * h; i++) { mr += data[i * ch]; mg += data[i * ch + 1]; mb += data[i * ch + 2] }
-    mr /= w * h; mg /= w * h; mb /= w * h
-    let covRG = 0, varR = 0, varG = 0
-    for (let i = 0; i < w * h; i++) {
-      const dr = data[i * ch] - mr, dg = data[i * ch + 1] - mg
-      covRG += dr * dg; varR += dr * dr; varG += dg * dg
-    }
-    const corr = varR && varG ? covRG / Math.sqrt(varR * varG) : 0
-    if (corr < 0.55) { signals.push(sig(`Channel correlation r=${corr.toFixed(2)} — decorrelated RGB, unusual for optics`, true)); score += 10 }
-    else { signals.push(sig(`Channel correlation r=${corr.toFixed(2)} — normal scene statistics`, false)) }
-
-    // Histogram combing
-    const hist = new Int32Array(256)
-    for (let i = 0; i < w * h * ch; i += ch) hist[data[i]]++
-    let zeros = 0
-    for (let v = 10; v < 246; v++) if (hist[v] === 0) zeros++
-    if (zeros > 60) { signals.push(sig(`Histogram combing — ${zeros} empty levels`, true)); score += 12 }
-
-    // Highlight clipping
-    let clip = 0
-    for (let i = 0; i < w * h; i++) if (data[i * ch] >= 254 && data[i * ch + 1] >= 254 && data[i * ch + 2] >= 254) clip++
-    const clipFrac = clip / (w * h)
-    if (clipFrac > 0.04) { signals.push(sig(`Highlight clipping ${(clipFrac * 100).toFixed(1)}% — digital rolloff`, true)); score += 6 }
-
-    // Edge density uniformity
-    let edgeSum = 0, edgeSq = 0, blocks = 0
-    for (let by = 0; by < nb; by++) for (let bx = 0; bx < nb; bx++) {
-      let e = 0
-      for (let y = by * bs + 1; y < (by + 1) * bs; y++) for (let x = bx * bs + 1; x < (bx + 1) * bs; x++) {
-        e += Math.abs(gray[y * S + x] - gray[y * S + x - 1]) + Math.abs(gray[y * S + x] - gray[y * S + x - S])
-      }
-      edgeSum += e; edgeSq += e * e; blocks++
-    }
-    const em = edgeSum / blocks
-    const esd = Math.sqrt(edgeSq / blocks - em * em)
-    const cv = em ? esd / em : 0
-    if (cv < 0.55) { signals.push(sig(`Edge density CV ${cv.toFixed(2)} — unnaturally uniform detail`, true)); score += 10 }
-    else { signals.push(sig(`Edge density CV ${cv.toFixed(2)} — varied natural detail`, false)) }
-
-    return { score: clamp(score, 0, 90), signals, confidence: Math.abs(score) > 28 ? 'high' : Math.abs(score) > 12 ? 'medium' : 'low' }
-  } catch {
-    return { score: 0, signals: [{ label: 'Pixel analysis unavailable', suspicious: false }], confidence: 'none' }
+  let score = 30
+  if (m.decay != null && (m.decay < 0.5 || m.decay > 2.1)) {
+    signals.push(sig(`Frequency decay exponent β=${m.decay.toFixed(2)}, outside the range of photographs (0.5 to 2.1)`, true)); score += 30
+  } else if (m.decay != null) {
+    signals.push(sig(`Frequency decay exponent β=${m.decay.toFixed(2)}, as in photographs`, false)); score -= 10
   }
+  if (m.noise < 0.0008) { signals.push(sig('No grain at all in the middle of the picture', true)); score += 20 }
+  else if (m.noise > 0.003) { signals.push(sig(`Grain and fine texture present (${m.noise.toFixed(4)})`, false)); score -= 8 }
+  if (m.range > 100 && m.emptyLevels > 0.5) { signals.push(sig(`${Math.round(m.emptyLevels * 100)}% of the brightness levels are unused, from heavy editing or few colours`, true)); score += 12 }
+  if (m.saturated > 0.4) { signals.push(sig(`Extreme colour in ${Math.round(m.saturated * 100)}% of the pixels`, true)); score += 8 }
+  if (m.clipped > 0.6) signals.push(sig('Mostly plain white: a document, drawing or cut-out more than a photo', false))
+  return { score: clamp(score, 0, 90), signals, confidence: score >= 50 ? 'medium' : 'low', measurements: { decay: +(m.decay ?? 0).toFixed(3), noise: +m.noise.toFixed(4), texture: +m.texture.toFixed(4) } }
 }
 
-// ─── 5. Model ensemble: worker + multi-provider cloud (HF/Replicate/fal) ────
-// Strong open detectors (CNNDet-style, TruFor/AIDE family) can be self-hosted
-// behind a tiny FastAPI worker (see /worker) on Modal/RunPod/HF Spaces; when
-// MODEL_WORKER_URL is configured it runs FIRST with the highest weight.
-// Cloud calls fan out through lib/providers.js: every model declares a
-// preferred provider (huggingface | replicate | fal) plus fallback providers,
-// each (provider,model) pair guarded by its own timeout + circuit breaker.
-// A model whose primary breaker is OPEN is retried transparently on a
-// fallback. Scores are fused by WEIGHTED RANK-AVERAGE (lib/fusion.js), never
-// by single vote or plain mean.
+// ─── 5. Models ───────────────────────────────────────────────────────────────
+// Your own worker (see worker/) is asked first, then the models at Hugging Face, Replicate and fal.ai.
+// lib/fusion.js combines the answers so that one model that is far off cannot decide alone.
 
-const DEFAULT_MODELS = [
-  { name: 'umm-maybe/AI-image-detector', weight: 0.25, provider: 'huggingface', fallbacks: ['replicate'] },
-  { name: 'haywoodsloan/ai-image-detector-deploy', weight: 0.40, provider: 'huggingface', fallbacks: ['replicate', 'fal'] },
-  { name: 'umitkaya/deepfake-detector-all-ViT', weight: 0.20, provider: 'huggingface', fallbacks: ['fal'] },
-  { name: 'shunk0211/deepfake-detection-multimodal', weight: 0.15, provider: 'huggingface', fallbacks: ['replicate'] },
+const HF_MODELS = [
+  { name: 'haywoodsloan/ai-image-detector-deploy', weight: 0.45, provider: 'huggingface' },
+  { name: 'Ateeqq/ai-vs-human-image-detector', weight: 0.35, provider: 'huggingface' },
+  { name: 'umm-maybe/AI-image-detector', weight: 0.2, provider: 'huggingface' },
 ]
+
+/** The models to ask. DETECT_MODELS picks from the built-in list, or names other Hugging Face models. */
+export function chosenModels() {
+  const providers = activeProviders(), models = []
+  if (providers.includes('huggingface')) {
+    const wanted = (process.env.DETECT_MODELS || '').split(',').map(name => name.trim()).filter(Boolean)
+    if (!wanted.length) models.push(...HF_MODELS)
+    for (const name of wanted) {
+      const known = HF_MODELS.filter(model => model.name.toLowerCase().includes(name.toLowerCase()))
+      if (known.length) models.push(...known)
+      else if (name.includes('/')) models.push({ name, weight: 0.3, provider: 'huggingface' })
+    }
+  }
+  if (providers.includes('replicate')) models.push({ name: process.env.REPLICATE_MODEL, weight: 0.4, provider: 'replicate' })
+  if (providers.includes('fal')) models.push({ name: process.env.FAL_MODEL, weight: 0.4, provider: 'fal' })
+  return models
+}
 
 async function callWorkerModel(sendBuffer, timeoutMs) {
   const url = process.env.MODEL_WORKER_URL
@@ -594,7 +477,7 @@ async function callWorkerModel(sendBuffer, timeoutMs) {
   const controller = new AbortController()
   const t = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const res = await fetch(`${url.replace(/\/$/, '')}/predict`, {
+    const res = await fetch(`${url.replace(/\/$/, '')}/classify`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/octet-stream',
@@ -620,9 +503,9 @@ async function callWorkerModel(sendBuffer, timeoutMs) {
   }
 }
 
-async function runModels(sendBuffer, mimeType) {
+export async function runModels(sendBuffer, mimeType) {
   const timeoutMs = Number(process.env.MODEL_TIMEOUT_MS || 12000)
-  const providers = activeProviders()
+  const models = chosenModels()
 
   // ── Self-hosted worker first (strongest model, no cold starts) ──
   let workerResult = null, workerFailed = null
@@ -634,30 +517,22 @@ async function runModels(sendBuffer, mimeType) {
     }
   }
 
-  if (!providers.length && !workerResult) {
+  if (!models.length && !workerResult) {
     return {
-      models: [], failed: [workerFailed || 'no model providers configured (HUGGINGFACE_API_KEY / REPLICATE_API_TOKEN / FAL_KEY)'],
-      degraded: true, degradedReason: 'ML models unavailable (server misconfigured)',
+      models: [], failed: [workerFailed || 'no model is set up'],
+      degraded: true, degradedReason: 'No AI model took part, only the checks of the file and its pixels',
       combined: null, disagreement: false, spread: 0, confidence: 'very_low', fusionMethod: 'none',
     }
   }
-  const enabled = (process.env.DETECT_MODELS || '')
-    .split(',').map(s => s.trim()).filter(Boolean)
-  const models = enabled.length
-    ? DEFAULT_MODELS.filter(m => enabled.some(e => m.name.includes(e)))
-    : DEFAULT_MODELS
-
   // Fan out across providers; each call handles its own breaker + fallback.
-  const results = providers.length
-    ? await Promise.allSettled(models.map(m => callProvider(m, sendBuffer, mimeType, timeoutMs).then(r => ({
+  const results = await Promise.allSettled(models.map(m => callProvider(m, sendBuffer, mimeType, timeoutMs).then(r => ({
         name: m.name,
-        shortName: m.name.split('/')[1],
+        shortName: m.name.split('/').pop(),
         weight: m.weight,
         aiScore: r.aiScore,
         rawLabels: r.rawLabels,
         provider: r.provider,
       }))))
-    : []
   const successful = results.filter(r => r.status === 'fulfilled').map(r => r.value)
   const failed = results.filter(r => r.status === 'rejected').map(r => String(r.reason?.message || r.reason).slice(0, 160))
   if (workerFailed) failed.push(workerFailed)
@@ -666,7 +541,7 @@ async function runModels(sendBuffer, mimeType) {
   if (successful.length === 0) {
     return {
       models: [], failed,
-      degraded: true, degradedReason: 'All ML models failed, cold-started or had open circuit breakers',
+      degraded: true, degradedReason: 'None of the AI models answered, so only the file and its pixels were checked',
       combined: null, disagreement: false, spread: 0, confidence: 'very_low', fusionMethod: 'none',
     }
   }
@@ -676,13 +551,13 @@ async function runModels(sendBuffer, mimeType) {
   const disagreement = spread > 25
   const variance = successful.reduce((s, m) => s + Math.pow(m.aiScore - combined, 2), 0) / successful.length
   const stdDev = Math.sqrt(variance)
-  const coverageShort = successful.length < models.length ? 1 : 0
-  const confidence = (stdDev < 8 && !coverageShort && method === 'rank-average') ? 'high' : stdDev < 22 ? 'medium' : 'low'
+  const silent = results.filter(r => r.status === 'rejected').length
+  const confidence = (stdDev < 8 && !silent && method === 'rank-average') ? 'high' : stdDev < 22 ? 'medium' : 'low'
 
   return {
     models: successful.map(m => ({ name: m.name, shortName: m.shortName, weight: m.weight, aiScore: m.aiScore, provider: m.provider || 'worker' })),
-    failed, degraded: successful.length < models.length,
-    degradedReason: successful.length < models.length ? `${models.length - successful.length} model(s) unavailable (timeouts/breakers) — rank-averaged across the rest` : null,
+    failed, degraded: silent > 0,
+    degradedReason: silent ? `${silent} of the AI models did not answer, the others did` : null,
     combined, disagreement, spread, confidence, fusionMethod: method,
   }
 }
@@ -741,16 +616,26 @@ export function uncertaintyBand(score, modelConfidence, layerConfs, degraded, mo
   return { lo, hi, label: `${lo}–${hi}%`, width: hi - lo }
 }
 
-export function computeVerdict(score, band, degraded, modelsAvailable) {
+function declaredVerdict(exif) {
+  const by = exif.aiTool && exif.aiTool !== 'an AI model' ? ` with ${exif.aiTool}` : ' with AI'
+  return { level: 'definitive-ai', emoji: '🤖', color: '#ef4444', line1: `The file itself says it was made${by}` }
+}
+
+export function computeVerdict(score, band, degraded, modelsAvailable, hasCamera = false) {
   const overlapUncertain = band.lo < 60 && band.hi >= 38
-  if (!modelsAvailable && score >= 60) return { level: 'uncertain', emoji: '🤔', color: '#eab308', line1: 'Leans AI-generated — but ML models were unavailable' }
-  if (!modelsAvailable && score < 60) return { level: 'likely-real', emoji: '✅', color: '#22c55e', line1: 'No strong AI indicators in local forensics (models offline)' }
+  if (!modelsAvailable && score >= 60) return { level: 'uncertain', emoji: '🤔', color: '#eab308', line1: 'Leans AI-generated, from the file and its pixels alone' }
+  if (!modelsAvailable && hasCamera && score < 38) return { level: 'likely-real', emoji: '✅', color: '#22c55e', line1: 'It has the metadata of a camera photo, and nothing points to AI' }
+  if (!modelsAvailable) return { ...ABSTAIN_VERDICT, line1: 'Nothing in the file or its pixels settles it' }
   if (degraded && score >= 60) return { level: 'likely-ai', emoji: '⚠️', color: '#f97316', line1: 'Likely AI-generated (limited evidence)' }
   if (score >= 85 && band.lo >= 78) return { level: 'definitive-ai', emoji: '🤖', color: '#ef4444', line1: 'This image is AI-generated' }
   if (score >= 60) return { level: 'likely-ai', emoji: '⚠️', color: '#f97316', line1: 'This image appears to be AI-generated' }
   if (overlapUncertain) return { level: 'uncertain', emoji: '🤔', color: '#eab308', line1: "We're uncertain about this image" }
   if (score >= 15) return { level: 'likely-real', emoji: '✅', color: '#22c55e', line1: 'This image appears to be real' }
   return { level: 'definitive-real', emoji: '✅', color: '#22c55e', line1: 'This image is a real photograph' }
+}
+
+export class UnreadableImageError extends Error {
+  constructor() { super('This file could not be read as an image'); this.status = 415 }
 }
 
 // ─── Main entry ──────────────────────────────────────────────────────────────
@@ -765,7 +650,7 @@ export async function analyzeImage(buffer, mimeType = 'image/jpeg') {
   let isAnimatedGif = false
   try {
     const meta = await sharp(buffer).metadata()
-    isAnimatedGif = meta.format === 'gif' && (meta.pageCount || 1) > 1
+    isAnimatedGif = meta.format === 'gif' && (meta.pages || 1) > 1
   } catch { /* fall through */ }
   if (isAnimatedGif) {
     const gifResult = await analyzeAnimatedGifFromBuffer(buffer, hash)
@@ -774,41 +659,44 @@ export async function analyzeImage(buffer, mimeType = 'image/jpeg') {
     return gifResult
   }
 
-  // Format conversion for models only — no resize/crop (matches HF playground)
+  // Models get the picture as it is. Unusual formats are converted first.
   let sendBuffer = buffer
   let imageDimensions = { width: 0, height: 0 }
   let format = mimeType
-  let gifFrames = 1
   try {
     const metadata = await sharp(buffer).metadata()
-    imageDimensions = { width: metadata.width || 0, height: metadata.height || 0 }
+    imageDimensions = { width: metadata.autoOrient?.width || metadata.width || 0, height: metadata.autoOrient?.height || metadata.height || 0 }
     format = metadata.format || mimeType
-    gifFrames = metadata.pageCount || 1
     if (metadata.format && !['jpeg', 'jpg', 'png', 'webp'].includes(metadata.format)) {
       sendBuffer = await sharp(buffer).jpeg({ quality: 92 }).toBuffer()
-      format = 'image/jpeg'
     }
   } catch { /* forward raw bytes */ }
 
   const dim = analyzeDimensions(imageDimensions.width, imageDimensions.height)
   const jpeg = analyzeJpegStructure(buffer)
   const exif = await analyzeMetadata(buffer, format)
-  const pix = await analyzePixels(buffer)
 
   // New forensic layers: PRNU + double-compression, generator fingerprints,
   // anatomy, saliency map. All share one square 256×256 decode to keep cost bounded.
+  let pix = { score: 0, signals: [{ label: 'The pixels could not be read', suspicious: false }], confidence: 'none' }
   let noise = null, anatomy = null, saliency = null, fingerprints = null
   try {
-    const { gray, data, size: S, channels } = await decodeSquareGray(buffer, 256)
-    noise = analyzeNoiseAndCompression(gray, S, buffer)
-    fingerprints = matchGeneratorFingerprints(gray, S)
-    anatomy = analyzeAnatomy(gray, S, data, S, S, channels)
-    saliency = buildSaliencyMap(gray, S, noise.maps)
-  } catch { /* layers are additive; pipeline survives without them */ }
+    const middle = await decodeMiddle(buffer)
+    pix = scorePixels(measurePixels(middle))
+    noise = analyzeNoise(middle.gray, S)
+    const native = Math.min(imageDimensions.width, imageDimensions.height) >= S
+    fingerprints = native ? matchGeneratorFingerprints(middle.gray, S, { jpeg: format === 'jpeg' }) : null
+    const whole = await decodeWhole(buffer)
+    anatomy = analyzeAnatomy(whole.gray, S, whole.data, S, S, whole.channels)
+    saliency = buildSaliencyMap(whole.gray, S, regionMaps(whole.gray, S))
+  } catch (error) {
+    if (!imageDimensions.width) throw new UnreadableImageError()
+    console.error('image layers failed:', error)
+  }
 
-  const models = await runModels(sendBuffer, format)
+  const models = await runModels(sendBuffer, sendBuffer === buffer ? `image/${format}` : 'image/jpeg')
 
-  const metaSuspicious = !!(exif.verdict === 'ai_tool' || exif.synthId || exif.gligen)
+  const metaSuspicious = !!(exif.aiTool || exif.synthId || exif.gligen) // the file says so itself
   const modelsAvailable = models.models.length > 0
   let score = fuse(models.combined, exif, dim, jpeg, pix, metaSuspicious, noise, anatomy, fingerprints, null)
 
@@ -820,8 +708,8 @@ export async function analyzeImage(buffer, mimeType = 'image/jpeg') {
   score = applyCorrection(score, cal)
   const { prob, calibrated } = calibrateScore(score, cal?.platt)
 
-  const band = uncertaintyBand(score, models.confidence, [exif.confidence, dim.confidence, pix.confidence, noise?.confidence], models.degraded, modelsAvailable)
-  let verdict = computeVerdict(score, band, models.degraded, modelsAvailable)
+  const band = metaSuspicious ? { lo: 90, hi: 99, label: '90–99%', width: 9 } : uncertaintyBand(score, models.confidence, [exif.confidence, dim.confidence, pix.confidence, noise?.confidence], models.degraded, modelsAvailable)
+  let verdict = metaSuspicious ? declaredVerdict(exif) : computeVerdict(score, band, models.degraded, modelsAvailable, exif.verdict === 'has_camera')
 
   // ── Abstain tier: never force a binary call on ambiguous media ──
   const abstain = cal?.abstain || { low: 0.32, high: 0.55 }
@@ -852,7 +740,7 @@ export async function analyzeImage(buffer, mimeType = 'image/jpeg') {
     dimensions: { ...dim, signals: annotate(dim.signals) },
     structure: { ...jpeg, signals: annotate(jpeg.signals) },
     pixels: { ...pix, signals: annotate(pix.signals) },
-    noise: noise ? { ...noise, signals: annotate(noise.signals), maps: undefined } : undefined,
+    noise: noise ? { ...noise, signals: annotate(noise.signals) } : undefined,
     fingerprints: fingerprints ? { ...fingerprints, signals: annotate(fingerprints.signals) } : undefined,
     anatomy: anatomy ? { ...anatomy, boxes: anatomy.boxes } : undefined,
   }
@@ -889,29 +777,45 @@ export async function analyzeImage(buffer, mimeType = 'image/jpeg') {
   return result
 }
 
+/** The models' answers for a few frames, averaged per model. */
+export async function askAboutFrames(frames) {
+  const answers = []
+  for (const frame of frames) {
+    answers.push(await runModels(frame, 'image/jpeg'))
+    if (!answers[0].models.length) return answers[0]
+  }
+  const good = answers.filter(answer => answer.combined != null)
+  const average = values => Math.round(values.reduce((a, b) => a + b, 0) / values.length)
+  const names = [...new Set(good.flatMap(answer => answer.models.map(model => model.name)))]
+  return {
+    ...good[0], combined: average(good.map(answer => answer.combined)), spread: Math.max(...good.map(answer => answer.spread)),
+    models: names.map(name => {
+      const all = good.flatMap(answer => answer.models.filter(model => model.name === name))
+      return { ...all[0], aiScore: average(all.map(model => model.aiScore)) }
+    }),
+  }
+}
+
 // ─── Animated-GIF wrapper (keeps full response shape consistent) ─────────────
 async function analyzeAnimatedGifFromBuffer(buffer, hash) {
   const gif = await analyzeAnimatedGif(buffer)
-  const dim = analyzeDimensions(gif.widthHint || 0, gif.heightHint || 0)
-  void dim
   const exif = await analyzeMetadata(buffer, 'image/gif').catch(() => ({ signals: [], confidence: 'none', aiScore: 0, exifWeight: 0 }))
-  // Fuse the per-frame spatial verdict with the cross-modal consistency layer
-  // (lib/temporal.js): flicker/outliers push toward AI, stability pulls back.
+  // Three frames also go to the AI models, when there are any.
+  const picks = [...new Set([0.15, 0.5, 0.85].map(part => Math.floor(part * Math.max((gif.totalFrames || 1) - 1, 0))))]
+  const models = await askAboutFrames(await Promise.all(picks.map(page => sharp(buffer, { page }).flatten({ background: '#fff' }).jpeg({ quality: 92 }).toBuffer())))
   const consistency = gif.consistency || null
-  const tmpNorm = consistency && typeof consistency.score === 'number'
-    ? clamp(50 + consistency.score * 1.5, 0, 100) : null
-  const raw = tmpNorm != null
-    ? Math.round(gif.score * 0.68 + (exif.aiScore || 0) * 0.14 + tmpNorm * 0.18)
-    : Math.round((gif.score ?? 50) * 0.82 + (exif.aiScore || 0) * 0.18)
+  const time = clamp(50 + (consistency?.score || 0) * 1.5, 0, 100)
+  const own = gif.score * 0.6 + (exif.aiScore || 0) * 0.15 + time * 0.25
+  const raw = Math.round(models.combined == null ? own : models.combined * 0.7 + own * 0.3)
   let score = clamp(raw, 1, 99)
   const cal = await getActiveCalibration().catch(() => null)
   const preCalScore = score
   score = applyCorrection(score, cal)
   const { prob, calibrated } = calibrateScore(score, cal?.platt)
-  const band = uncertaintyBand(score, 'low', ['low'], true, false)
-  let verdict = computeVerdict(score, band, true, false)
+  const band = uncertaintyBand(score, models.confidence, ['low'], models.degraded, models.models.length > 0)
+  let verdict = exif.aiTool ? declaredVerdict(exif) : computeVerdict(score, band, models.degraded, models.models.length > 0)
   const abstain = cal?.abstain || { low: 0.32, high: 0.55 }
-  const abstaining = shouldAbstain(prob, { abstain, spread: 0, modelCount: 0, degraded: true }) && !(exif.verdict === 'ai_tool' || exif.synthId)
+  const abstaining = shouldAbstain(prob, { abstain, spread: models.spread, modelCount: models.models.length, degraded: models.degraded }) && !exif.aiTool
   if (abstaining) verdict = ABSTAIN_VERDICT
   const annotate = arr => (arr || []).map(s => ({ ...s, why: explainSignal(s.label) }))
   return {
@@ -924,15 +828,16 @@ async function analyzeAnimatedGifFromBuffer(buffer, hash) {
     band,
     verdict,
     calibration: preCalScore !== score ? { applied: true, before: preCalScore, after: score, platt: calibrated } : { applied: false, platt: calibrated },
-    confidence: 'low',
-    degraded: true,
-    degradedReason: `Animated GIF: ${gif.framesSampled || 0}/${gif.totalFrames || '?'} keyframes analyzed with temporal forensics (ML ensemble runs on still frames only)`,
-    imageDimensions: { width: 0, height: 0 },
+    confidence: models.models.length ? models.confidence : 'low',
+    degraded: models.degraded,
+    degradedReason: models.degradedReason,
+    combined: models.combined,
+    imageDimensions: { width: gif.width || 0, height: gif.height || 0 },
     animated: true,
     temporal: gif.temporal,
     perFrame: gif.perFrame,
     layers: {
-      models: { available: false, degraded: true, reason: 'animated input', results: [], failed: [], disagreement: false, spread: 0, confidence: 'very_low' },
+      models: { available: models.models.length > 0, degraded: models.degraded, reason: models.degradedReason, combined: models.combined, results: models.models, failed: models.failed, disagreement: models.disagreement, spread: models.spread, confidence: models.confidence },
       metadata: { ...exif, signals: annotate(exif.signals) },
       dimensions: { score: 50, signals: [] },
       structure: { score: 50, signals: [] },

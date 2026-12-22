@@ -23,7 +23,7 @@ export default function ApiGuide() {
   -H "Content-Type: application/json" \\
   -d '{"url":"https://example.com/photo.jpg"}'`}</code>
       <P><strong>Optional API key header:</strong></P>
-      <code style={code}>{`-H "x-api-key: YOUR_KEY"   # raises per-IP rate limit`}</code>
+      <code style={code}>{`-H "Authorization: Bearer YOUR_KEY"   # raises the limit`}</code>
 
       <H2>Response shape</H2>
       <code style={code}>{`{
@@ -33,13 +33,13 @@ export default function ApiGuide() {
   "verdict": { "level": "definitive-ai", "emoji": "🤖",
                "color": "#ef4444", "line1": "This image is AI-generated" },
   "confidence": "high",          // high | medium | low
-  "degraded": false,             // true => partial evidence, treat as provisional
+  "degraded": false,             // true => not every AI model answered
   "layers": {
     "models":     { available, degraded, combined, results[], disagreement },
-    "metadata":   { score, verdict, signals[] },   // EXIF · XMP · C2PA · SynthID
+    "metadata":   { score, verdict, signals[] },   // EXIF · XMP · C2PA · saved prompts
     "dimensions": { score, signals[] },
-    "structure":  { score, signals[] },            // JPEG container forensics
-    "pixels":     { score, signals[] }             // FFT · texture · symmetry
+    "structure":  { score, signals[] },            // how the file was saved
+    "pixels":     { score, signals[] }             // frequencies · grain
   },
   "cached": false
 }`}</code>
@@ -53,15 +53,18 @@ export default function ApiGuide() {
         'POST /api/audio — multipart audio with optional reference field for bounded spectral voice consistency evidence.',
         'POST /api/report — create a shareable 7-day report (link: /r/<id>); accepts the same inputs.',
         'POST /api/feedback — send { score, verdict, judgement } to calibrate accuracy.',
-        'GET /api/stats — aggregate usage counters (no per-user data).',
+        'GET /api/status — which models are active, and usage counters (no per-user data).',
+        'POST /api/text — {"text": "..."}, at least 40 words.',
+        'POST /api/provenance — multipart field file; camera data and Content Credentials.',
+        'POST /api/bulk — {"urls": [...]} or CSV, up to 50 image links.',
       ]} />
 
       <H2>Limits & rules</H2>
       <UL items={[
         'Anonymous: 12 detections/min per IP (429 + retryAfter when exceeded).',
-        'Max file size 20 MB; PNG/JPG/WEBP/GIF/BMP accepted (converted internally).',
+        'Images up to 10 MB: JPEG, PNG, WebP, AVIF, GIF and TIFF. This site accepts uploads up to 4.5 MB, so send a link for larger ones.',
         'URL mode rejects private/internal addresses (SSRF protection) and non-image responses.',
-        'Images are processed transiently and never stored — results cache for 15 minutes.',
+        'Images are processed transiently and never stored — results are cached for 10 minutes.',
       ]} />
     </ContentShell>
   )

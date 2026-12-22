@@ -7,7 +7,7 @@
 // calibration wiring and shareable reports. One component powers /isitext and
 // /isitaudio so both stay feature-identical to images.
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import Link from 'next/link'
 import SignalChip from './SignalChip'
 import { ToolNav } from './ToolChrome'
@@ -63,16 +63,15 @@ export default function SiblingTool({ kind, api, title, intro, placeholder, acce
   const [sharing, setSharing] = useState(false)
   const [history, setHistory] = useState([])
 
-  useEffect(() => { setHistory(loadHistory(kind)) }, [kind])
+  // Browser storage does not exist while the page is made on the server, so it is read right after.
+  useEffect(() => {
+    const later = setTimeout(() => setHistory(loadHistory(kind)), 0)
+    return () => clearTimeout(later)
+  }, [kind])
 
   // local preview URL for the uploaded audio (revoked on change/unmount)
-  const [objectUrl, setObjectUrl] = useState(null)
-  useEffect(() => {
-    if (!file) { setObjectUrl(null); return }
-    const u = URL.createObjectURL(file)
-    setObjectUrl(u)
-    return () => URL.revokeObjectURL(u)
-  }, [file])
+  const objectUrl = useMemo(() => (file ? URL.createObjectURL(file) : null), [file])
+  useEffect(() => () => { if (objectUrl) URL.revokeObjectURL(objectUrl) }, [objectUrl])
 
   useEffect(() => {
     if (!res) return
@@ -80,11 +79,9 @@ export default function SiblingTool({ kind, api, title, intro, placeholder, acce
     const dur = 700
     const step = ts => {
       if (!start) start = ts
-      setDisplayScore(Math.min(100, Math.round((ts - start) / dur * 100)))
+      setDisplayScore(Math.round(res.score * Math.min(1, (ts - start) / dur)))
       if (ts - start < dur) raf = requestAnimationFrame(step)
     }
-    cancelAnimationFrame(raf)
-    setDisplayScore(0)
     raf = requestAnimationFrame(step)
     return () => cancelAnimationFrame(raf)
   }, [res])
@@ -93,7 +90,7 @@ export default function SiblingTool({ kind, api, title, intro, placeholder, acce
     const entry = { kind, id: r.id, score: r.score, level: r.verdict?.level, line1: r.verdict?.line1, at: r.analyzedAt || Date.now(), name: kind === 'text' ? `${String(text).trim().slice(0, 40)}…` : fileName }
     let next = []
     try {
-      next = [entry, ...(JSON.parse(localStorage.getItem(HISTORY_KEY)) || []).filter(h => h.kind !== kind)].slice(0, 24)
+      next = [entry, ...(JSON.parse(localStorage.getItem(HISTORY_KEY)) || [])].slice(0, 24)
       localStorage.setItem(HISTORY_KEY, JSON.stringify(next))
     } catch { /* storage blocked */ }
     setHistory(next.filter(h => h.kind === kind))
@@ -353,7 +350,7 @@ export default function SiblingTool({ kind, api, title, intro, placeholder, acce
 
             {res.degraded && (
               <div style={{ padding: '0.7rem 1.5rem', background: surface, borderBottom: `1px solid ${line}`, fontSize: '0.8rem', color: ink, borderLeft: '3px solid #161616' }}>
-                Reduced-evidence mode: {res.degradedReason} Treat this verdict as provisional.
+                {res.degradedReason}
               </div>
             )}
 
@@ -552,7 +549,7 @@ function Waveform({ result }) {
   const bw = Math.max(1.5, W / Math.max(env.length, 1) - 1)
   return (
     <div>
-      <svg viewBox={`0 0 ${W} ${H + 18}`} width="100%" height="auto" role="img" aria-label="Audio waveform with per-window suspicion coloring" style={{ display: 'block', background: '#fafafa', border: `1px solid ${line}`, borderRadius: 6 }}>
+      <svg viewBox={`0 0 ${W} ${H + 18}`} width="100%" role="img" aria-label="Audio waveform with per-window suspicion coloring" style={{ display: 'block', background: '#fafafa', border: `1px solid ${line}`, borderRadius: 6 }}>
         {env.map((p, i) => {
           const h = Math.max(2, p * (H - 10))
           const x = (i * W) / env.length

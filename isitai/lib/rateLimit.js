@@ -3,7 +3,9 @@
 // bucket which is acceptable for abuse mitigation on a free tool.
 // Set RATE_LIMIT_DISABLED=1 in dev to turn it off.
 
-const buckets = new Map() // key -> { count, resetAt }
+import { shared } from './shared.js'
+
+const buckets = shared('rates', () => new Map()) // key -> { count, resetAt }
 
 let lastSweep = Date.now()
 

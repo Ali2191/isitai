@@ -4,12 +4,12 @@
 // vocoder comb artifacts, zero-peak silence patterns, and spectral flatness.
 // Falls back to container/metadata heuristics when decoding isn't possible.
 
-import { spawn } from 'child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'fs/promises'
-import { tmpdir } from 'os'
-import { join } from 'path'
-import { hashImage } from './cache'
-import { hasFfmpeg } from './videoAnalyze'
+import { hashImage } from './cache.js'
+import { audioSamples } from './ffmpeg.js'
+
+export class UnreadableAudioError extends Error {
+  constructor(reason) { super(`This audio could not be read: ${reason}`); this.status = 415 }
+}
 
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024
 
@@ -46,53 +46,19 @@ function pcmStats(int16) {
   }
 }
 
-async function decodeToPcm(buffer) {
-  const dir = await mkdtemp(join(tmpdir(), 'isitai-aud-'))
-  try {
-    const src = join(dir, 'in')
-    await writeFile(src, buffer)
-    await new Promise((resolve, reject) => {
-      const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', src,
-        '-f', 's16le', '-acodec', 'pcm_s16le', '-ac', '1', '-ar', '16000', join(dir, 'out.raw')],
-      { stdio: ['ignore', 'ignore', 'pipe'] })
-      let err = ''; p.stderr.on('data', d => { err += d })
-      p.on('error', reject); p.on('close', c => c === 0 ? resolve() : reject(new Error(err.slice(0, 140))))
-    })
-    const raw = await readFile(join(dir, 'out.raw'))
-    return new Int16Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 2))
-  } finally { await rm(dir, { recursive: true, force: true }) }
-}
-
 export async function analyzeAudioBuffer(buffer, mimeType = 'audio/mpeg') {
   const sha = hashImage(buffer)
   const signals = []
-  let score = 50, decoded = false
-
-  // Container sniffing: some generators stamp recognizable headers
-  const head = buffer.subarray(0, 64).toString('latin1')
-  if (/LMMF|LAME3\.9[0-3]/.test(head)) signals.push({ label: 'Encoder signature consistent with synthetic/converted audio tooling', suspicious: true, weight: 6 })
-
-  let st = null, waveform = null
-  if (await hasFfmpeg()) {
-    try {
-      const pcm = await decodeToPcm(buffer)
-      st = pcmStats(pcm)
-      decoded = !!st
-      waveform = audioWaveformSummary(pcm)
-      if (st) {
-        signals.push({ label: `Duration ${st.durationSec}s · RMS ${st.rms} · peak ${st.peak}`, suspicious: false })
-        if (st.nearZeroRatio < 0.0005 && st.rms > 3000) { score += 16; signals.push({ label: 'No natural silence floor — every sample carries energy (TTS/music-model tell)', suspicious: true }) }
-        if (st.clippedRatio === 0 && st.peak < 28000 && st.peak > 20000) { score += 8; signals.push({ label: 'Suspiciously tidy peak level without codec clipping', suspicious: true }) }
-        if (st.hfRatio < 0.08) { score += 12; signals.push({ label: `Weak high-frequency content (HF ratio ${st.hfRatio}) — band-limited synthesis`, suspicious: true }) }
-        else if (st.hfRatio > 0.5) { score -= 8; signals.push({ label: 'Broadband noise floor present — consistent with real recording', suspicious: false }) }
-        if (st.zeroCrossRate > 0.35) { score += 6; signals.push({ label: 'Very high zero-crossing rate — periodic vocoder texture', suspicious: true }) }
-      }
-    } catch (e) {
-      signals.push({ label: `Audio decode failed: ${String(e?.message || e).slice(0, 90)}`, suspicious: false })
-    }
-  } else {
-    signals.push({ label: 'ffmpeg unavailable — PCM forensics skipped on this host', suspicious: false })
-  }
+  let score = 50, pcm
+  try { pcm = await audioSamples(buffer) } catch (e) { throw new UnreadableAudioError(e.message) }
+  const st = pcmStats(pcm)
+  const waveform = audioWaveformSummary(pcm)
+  signals.push({ label: `Duration ${st.durationSec}s · average level ${st.rms} · peak ${st.peak}`, suspicious: false })
+  if (st.nearZeroRatio < 0.0005 && st.rms > 3000) { score += 16; signals.push({ label: 'No natural silence floor — every sample carries energy (TTS/music-model tell)', suspicious: true }) }
+  if (st.clippedRatio === 0 && st.peak < 28000 && st.peak > 20000) { score += 8; signals.push({ label: 'Suspiciously tidy peak level without codec clipping', suspicious: true }) }
+  if (st.hfRatio < 0.08) { score += 12; signals.push({ label: `Weak high-frequency content (HF ratio ${st.hfRatio}) — band-limited synthesis`, suspicious: true }) }
+  else if (st.hfRatio > 0.5) { score -= 8; signals.push({ label: 'Broadband noise floor present — consistent with real recording', suspicious: false }) }
+  if (st.zeroCrossRate > 0.35) { score += 6; signals.push({ label: 'Very high zero-crossing rate — periodic vocoder texture', suspicious: true }) }
 
   score = Math.max(1, Math.min(99, Math.round(score)))
   const verdict = score >= 60
@@ -102,9 +68,9 @@ export async function analyzeAudioBuffer(buffer, mimeType = 'audio/mpeg') {
   return {
     id: sha.slice(0, 16), sha256: sha, kind: 'audio', score,
     band: { lo: Math.max(0, score - 20), hi: Math.min(100, score + 20), label: `${Math.max(0, score - 20)}–${Math.min(100, score + 20)}%` },
-    verdict, confidence: decoded ? 'low' : 'very_low', degraded: !decoded,
-    degradedReason: decoded ? 'Statistical audio forensics only; no neural ASVspoof-style anti-deepfake model attached.' : 'Could not decode PCM on this server.',
-    decoded, stats: st, waveform, signals, mimeType, analyzedAt: Date.now(),
+    verdict, confidence: 'low', degraded: false,
+    degradedReason: null,
+    decoded: true, stats: st, pcm, waveform, signals, mimeType, analyzedAt: Date.now(),
     privacy: 'Audio was analyzed transiently in memory and discarded. Nothing stored.',
   }
 }

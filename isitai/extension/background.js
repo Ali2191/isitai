@@ -1,6 +1,4 @@
-// IsItAI browser extension — right-click any image → open the report page.
-// Acquisition channel: detection happens on isitai.app (URL mode), so the
-// extension itself stays trivial and passes store review easily.
+// Right-click an image to open its result on the IsItAI website. The extension reads nothing on the page.
 
 const SITE = 'https://isitai-gilt.vercel.app'
 
@@ -12,7 +10,7 @@ chrome.runtime.onInstalled.addListener(() => {
   })
   chrome.contextMenus.create({
     id: 'isitai-detect-page',
-    title: 'IsItAI — open detector',
+    title: 'Open IsItAI',
     contexts: ['page'],
   })
 })

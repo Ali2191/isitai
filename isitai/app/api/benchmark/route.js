@@ -6,7 +6,7 @@ import { evaluate } from '../../../lib/benchmark'
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
-const DATA_DIR = process.env.DATA_DIR || join(process.cwd(), '.data')
+const DATA_DIR = process.env.DATA_DIR || join(/* turbopackIgnore: true */ process.cwd(), '.data')
 
 // GET /api/benchmark — published evaluation vs labeled reference sets.
 export async function GET() {

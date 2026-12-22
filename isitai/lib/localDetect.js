@@ -31,12 +31,14 @@ export async function localAnalyzeMetadata(file) {
     const signals = []
     let rawScore = 0
     if (text.includes('c2pa')) { signals.push({ label: 'C2PA content credentials present', suspicious: false }); rawScore = 0 }
+    if (text.replaceAll('compositewithtrainedalgorithmicmedia', '').includes('trainedalgorithmicmedia')) { signals.push({ label: 'Labelled as made by AI (IPTC digital source type)', suspicious: true }); return { score: 97, signals, confidence: 'high' } }
+    if (/parameters\0[^\0]*steps: \d+|"class_type"/.test(text)) { signals.push({ label: 'AI tool: Stable Diffusion or ComfyUI (settings saved in the file)', suspicious: true }); return { score: 97, signals, confidence: 'high' } }
     if (text.includes('synthid') || text.includes('invisiblewatermark')) { signals.push({ label: 'SynthID / AI watermark marker found', suspicious: true }); rawScore = 95 }
     if (text.includes('gligen')) { signals.push({ label: 'GLIGEN watermark found', suspicious: true }); rawScore = Math.max(rawScore, 90) }
 
     const exif = await exifrParse(file)
     if (!exif || Object.keys(exif).length === 0) {
-      if (rawScore < 50) { signals.push({ label: 'No EXIF data', suspicious: true }); rawScore = Math.max(rawScore, 62) }
+      if (rawScore < 50) { signals.push({ label: 'No EXIF data', suspicious: true }); rawScore = Math.max(rawScore, 50) }
       return { score: Math.min(97, rawScore), signals, confidence: 'medium' }
     }
     const sw = (exif.Software || exif.software || exif.CreatorTool || '').toLowerCase()
@@ -121,7 +123,7 @@ export async function localPixelAnalysis(file) {
   })
 }
 
-export async function runLocalAnalysis(file) {
+export async function detectLocally(file) {
   const dims = await new Promise(resolve => {
     const img = new Image(); const url = URL.createObjectURL(file)
     img.onload = () => { URL.revokeObjectURL(url); resolve(localAnalyzeDimensions(img.naturalWidth, img.naturalHeight)) }
@@ -130,8 +132,9 @@ export async function runLocalAnalysis(file) {
   })
   const [meta, pix] = await Promise.all([localAnalyzeMetadata(file), localPixelAnalysis(file)])
   // Weighted fusion — metadata dominates, pixels are weak evidence locally
-  const score = Math.round(Math.max(1, Math.min(99, meta.score * 0.5 + pix.score * 0.3 + dims.score * 0.2)))
-  const bandHalf = 20 // local-only is inherently less certain
+  const declared = meta.score >= 95 // the file itself says it was made with AI
+  const score = declared ? 95 : Math.round(Math.max(1, Math.min(99, meta.score * 0.5 + pix.score * 0.3 + dims.score * 0.2)))
+  const bandHalf = declared ? 4 : 20 // local-only is inherently less certain
   const band = { lo: Math.max(0, score - bandHalf), hi: Math.min(100, score + bandHalf), label: `${Math.max(0, score - bandHalf)}–${Math.min(100, score + bandHalf)}%` }
   const verdict = score >= 82
     ? { level: 'likely-ai', emoji: '⚠️', color: '#f97316', line1: 'This image appears to be AI-generated', line2: `Local heuristics lean ${score}% toward AI.`, sub: 'Run with models disabled in settings for full server accuracy.' }

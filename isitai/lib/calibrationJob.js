@@ -5,7 +5,9 @@
 // calibration so a single noisy week can't swing verdicts). Also suggests
 // threshold shifts when a bucket's agreement collapses.
 
-import { getCalibrationStats, getActiveCalibration, publishCalibration, BUCKETS } from './calibration'
+import { getCalibrationStats, getActiveCalibration, publishCalibration, getSamples, BUCKETS } from './calibration.js'
+
+import { plattFit } from './fusion.js'
 
 const MIN_SAMPLES_PER_BUCKET = 15   // don't act on noise
 const MAX_CORRECTION = 6            // never override evidence, only refine
@@ -50,6 +52,9 @@ export async function runCalibration({ force = false } = {}) {
     else if (skew < -0.3) thresholds.aiLikely = Math.max(50, thresholds.aiLikely - 2)
   }
 
+  // From 40 answers on, scores are also mapped to how often the answer really was AI.
+  const curve = plattFit(await getSamples())
+
   const cal = {
     computedAt: Date.now(),
     samples: stats.total,
@@ -57,6 +62,7 @@ export async function runCalibration({ force = false } = {}) {
     actionableBuckets: actionable,
     corrections,
     thresholds,
+    platt: curve && !curve.rejected ? { a: +curve.a.toFixed(4), b: +curve.b.toFixed(4), n: curve.n } : null,
     note: force ? 'Manual run' : 'Weekly automatic recalibration',
     historyNotes: [...(prev.historyNotes || []).slice(-6), ...notes],
   }

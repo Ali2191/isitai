@@ -3,9 +3,11 @@
 // users can see model health, degraded-mode frequency and cache hit rate.
 // No external deps; resets on cold start (serverless-friendly by design).
 
-const endpoints = new Map() // name -> { count, errors, lastLatencyMs, ewmaLatencyMs }
-const events = [] // { at, kind, detail }  (ring, max 100)
-const startedAt = Date.now()
+import { shared } from './shared.js'
+
+const endpoints = shared('endpoints', () => new Map()) // name -> { count, errors, lastLatencyMs, ewmaLatencyMs }
+const events = shared('events', () => []) // { at, kind, detail }  (ring, max 100)
+const { startedAt } = shared('start', () => ({ startedAt: Date.now() }))
 
 export function record(name, ms, ok = true) {
   let e = endpoints.get(name)

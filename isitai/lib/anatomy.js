@@ -197,20 +197,16 @@ export function analyzeAnatomy(gray, S, data, w, h, ch) {
   if (eyes && eyes.span > 4) {
     // Asymmetry metrics
     const depthDiff = Math.abs(eyes.left.depth - eyes.right.depth) / (Math.max(eyes.left.depth, eyes.right.depth) || 1e-9)
-    const yOff = Math.abs(eyes.left.y - eyes.right.y) / face.box.h
-    if (depthDiff > 0.62) {
+    const yOff = Math.abs(eyes.left.y - eyes.right.y) / face.px.h
+    if (depthDiff > 0.85) {
       suspicious = true
       signals.push({ label: `Warped eyes — one eye ${Math.round(depthDiff * 100)}% darker/flatter than the other`, suspicious: true })
       const worst = eyes.left.depth < eyes.right.depth ? eyes.left : eyes.right
       boxes.push({ x: (worst.x - 4) / S, y: (worst.y - 4) / S, w: 8 / S, h: 8 / S, label: 'warped eye', severity: Math.min(1, depthDiff) })
-    } else if (depthDiff < 0.22) {
-      signals.push({ label: 'Eye darkness near-identical — uncanny GAN symmetry', suspicious: true })
-      suspicious = true
-      boxes.push({ x: face.box.x + face.box.w * 0.18, y: face.box.y + face.box.h * 0.28, w: face.box.w * 0.64, h: face.box.h * 0.2, label: 'symmetric eyes', severity: 0.5 })
     } else {
       signals.push({ label: 'Eye asymmetry within natural human range', suspicious: false })
     }
-    if (yOff > 0.055) {
+    if (yOff > 0.2) {
       suspicious = true
       signals.push({ label: `Eyes vertically misaligned (${Math.round(yOff * 100)}% of face height)`, suspicious: true })
       boxes.push({ x: face.box.x + face.box.w * 0.15, y: face.box.y + face.box.h * 0.26, w: face.box.w * 0.7, h: face.box.h * 0.24, label: 'misaligned eyes', severity: Math.min(1, yOff * 8) })

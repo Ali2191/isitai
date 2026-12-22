@@ -1,12 +1,15 @@
 import { analyzeImage, MAX_BYTES } from '../../../lib/analyze'
 import { rateLimit, getClientIp, rateLimitResponse } from '../../../lib/rateLimit'
 import { getCached } from '../../../lib/cache'
+import { fetchImageFromUrl } from '../../../lib/fetchImage'
+import { record } from '../../../lib/metrics'
 
 export const runtime = 'nodejs'
 export const maxDuration = 60
 
 // POST /api/detect  — multipart form with `image` file OR JSON body { url }
 export async function POST(request) {
+  const started = Date.now()
   try {
     // ── API key auth (optional): raises limits when ISITAI_API_KEY is configured ──
     const serverKey = process.env.ISITAI_API_KEY
@@ -48,15 +51,8 @@ export async function POST(request) {
       if (!url || typeof url !== 'string') {
         return Response.json({ error: 'Provide an image "url" or upload a file' }, { status: 400 })
       }
-      let parsed
-      try { parsed = new URL(url) } catch {
-        return Response.json({ error: 'Invalid URL' }, { status: 400 })
-      }
-      if (!/^https?:$/.test(parsed.protocol)) {
-        return Response.json({ error: 'Only http(s) URLs are supported' }, { status: 400 })
-      }
       const fetched = await fetchImageFromUrl(url)
-      if ('error' in fetched) return Response.json(fetched.body, { status: fetched.status })
+      if (fetched.error) return Response.json({ error: fetched.error }, { status: fetched.status })
       buffer = fetched.buffer
       mimeType = fetched.mimeType
       source = 'url'
@@ -65,51 +61,11 @@ export async function POST(request) {
     }
 
     const result = await analyzeImage(buffer, mimeType)
+    record('detect', Date.now() - started, true)
     return Response.json({ ...result, source, rateRemaining: rl.remaining })
   } catch (error) {
-    return Response.json({ error: String(error?.message || error).slice(0, 200) }, { status: 500 })
-  }
-}
-
-// SSRF guard: reject localhost/private/link-local ranges before fetching
-const BLOCKED_HOST_RE = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|\[?::1\]?|\[?f[cd])/i
-
-async function fetchImageFromUrl(url) {
-  const fail = (msg, status) => ({ error: msg, status, body: { error: msg } })
-  let hostname
-  try { hostname = new URL(url).hostname } catch { return fail('Invalid URL', 400) }
-  if (BLOCKED_HOST_RE.test(hostname)) return fail('Fetching internal/private addresses is not allowed', 400)
-  try {
-    const controller = new AbortController()
-    const t = setTimeout(() => controller.abort(), 12_000)
-    const res = await fetch(url, {
-      signal: controller.signal,
-      redirect: 'manual',
-      headers: { 'User-Agent': 'isitai-detector/1.0', Accept: 'image/*' },
-    })
-    // follow up to 2 redirects manually, re-checking each hop
-    let finalRes = res
-    let hops = 0
-    while ([301, 302, 303, 307, 308].includes(finalRes.status) && hops < 2) {
-      const loc = finalRes.headers.get('location')
-      if (!loc) break
-      const next = new URL(loc, url).toString()
-      let nh
-      try { nh = new URL(next).hostname } catch { clearTimeout(t); return fail('Invalid redirect target', 422) }
-      if (BLOCKED_HOST_RE.test(nh)) { clearTimeout(t); return fail('Redirect points to a private address', 400) }
-      finalRes = await fetch(next, { signal: controller.signal, redirect: 'manual', headers: { Accept: 'image/*' } })
-      hops++
-    }
-    clearTimeout(t)
-    if (!finalRes.ok) return fail(`Remote server returned ${finalRes.status}`, 422)
-    const ct = finalRes.headers.get('content-type') || 'image/jpeg'
-    if (!ct.startsWith('image/')) return fail('URL did not return an image', 415)
-    const ab = await finalRes.arrayBuffer()
-    if (ab.byteLength > MAX_BYTES) return fail(`Remote image too large (${Math.round(ab.byteLength / 1024 / 1024)} MB, limit ${MAX_BYTES / 1024 / 1024} MB)`, 413)
-    if (ab.byteLength < 100) return fail('Remote image appears empty', 422)
-    return { buffer: Buffer.from(ab), mimeType: ct.split(';')[0].trim() }
-  } catch (e) {
-    return fail(`Could not fetch URL: ${String(e?.message || e).slice(0, 120)}`, 422)
+    record('detect', Date.now() - started, false)
+    return Response.json({ error: String(error?.message || error).slice(0, 200) }, { status: error?.status || 500 })
   }
 }
 
@@ -120,7 +76,7 @@ export async function GET(request) {
   const id = searchParams.get('id')
   if (id) {
     const hit = getCached(id)
-    if (!hit) return Response.json({ error: 'No cached result for that id. Results are kept for 15 minutes.' }, { status: 404 })
+    if (!hit) return Response.json({ error: 'No cached result for that id. Results are kept for 10 minutes.' }, { status: 404 })
     return Response.json({ ...hit, cached: true })
   }
   return Response.json({
